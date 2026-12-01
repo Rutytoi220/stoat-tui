@@ -508,6 +508,8 @@ impl VoiceEngine {
             let mut camera_running = false;
             let mut camera_capture_task: Option<JoinHandle<()>> = None;
             let mut camera_cap_stop: Option<Arc<AtomicBool>> = None;
+            let mut published_camera_sid: Option<TrackSid> = None;
+            let (camera_sid_tx, mut camera_sid_rx) = mpsc::unbounded_channel::<TrackSid>();
             let mut screen_task: Option<JoinHandle<()>> = None;
             let mut published_screen_sid: Option<TrackSid> = None;
             let (screen_sid_tx, mut screen_sid_rx) = mpsc::unbounded_channel::<TrackSid>();
@@ -535,6 +537,9 @@ impl VoiceEngine {
 
                         while let Ok(sid) = screen_sid_rx.try_recv() {
                             published_screen_sid = Some(sid);
+                        }
+                        while let Ok(sid) = camera_sid_rx.try_recv() {
+                            published_camera_sid = Some(sid);
                         }
 
                         let want_screen = screensharing.load(Ordering::SeqCst);
@@ -591,6 +596,7 @@ impl VoiceEngine {
                                 pending_camera_device.clone(),
                                 frame_slot.clone(),
                                 active_remote_video_tracks.clone(),
+                                camera_sid_tx.clone(),
                                 event_tx.clone(),
                             );
                             camera_capture_task = Some(task);
@@ -604,16 +610,16 @@ impl VoiceEngine {
                                 stop.store(true, Ordering::SeqCst);
                             }
                             if let Some(task) = camera_capture_task.take() {
-                                task.abort();
+                                // Signal stop first (above), then await graceful exit so ffmpeg is killed/reaped.
+                                let _ = tokio::time::timeout(Duration::from_millis(1500), task).await;
                             }
-                            let slot = frame_slot.blocking_lock();
+                            if let Some(sid) = published_camera_sid.take() {
+                                let _ = room.local_participant().unpublish_track(&sid).await;
+                            }
+                            let mut slot = frame_slot.lock().await;
                             if slot.as_ref().map(|s| !s.is_remote).unwrap_or(false) {
-                                drop(slot);
-                                let mut slot = frame_slot.lock().await;
                                 *slot = None;
                                 let _ = event_tx.try_send(AppEvent::VideoFrameReady);
-                            } else {
-                                drop(slot);
                             }
                         }
                     }
@@ -879,6 +885,26 @@ impl VoiceEngine {
             if let Some(sid) = published_screen_sid.take() {
                 let _ = room.local_participant().unpublish_track(&sid).await;
             }
+
+            // Ensure camera capture is torn down on call exit/leave.
+            camera_active.store(false, Ordering::SeqCst);
+            if let Some(stop) = camera_cap_stop.take() {
+                stop.store(true, Ordering::SeqCst);
+            }
+            if let Some(task) = camera_capture_task.take() {
+                let _ = tokio::time::timeout(Duration::from_millis(1500), task).await;
+            }
+            if let Some(sid) = published_camera_sid.take() {
+                let _ = room.local_participant().unpublish_track(&sid).await;
+            }
+            {
+                let mut slot = frame_slot.lock().await;
+                if slot.as_ref().map(|s| !s.is_remote).unwrap_or(false) {
+                    *slot = None;
+                    let _ = event_tx.try_send(AppEvent::VideoFrameReady);
+                }
+            }
+
             shutdown.store(true, Ordering::SeqCst);
             mic_task.abort();
             let _ = room.close().await;
@@ -1064,6 +1090,7 @@ fn spawn_local_camera_capture(
     pending_camera_device: Arc<StdMutex<Option<String>>>,
     frame_slot: Arc<Mutex<Option<VideoFrameSnapshot>>>,
     active_remote_video_tracks: Arc<StdMutex<HashSet<String>>>,
+    camera_sid_tx: mpsc::UnboundedSender<TrackSid>,
     event_tx: mpsc::Sender<AppEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1148,12 +1175,14 @@ fn spawn_local_camera_capture(
                         .await
                     {
                         Ok(pub_ref) => {
+                            let sid = pub_ref.sid();
                             log_info!(
                                 "Camera capture: published track sid={} ({}x{})",
-                                pub_ref.sid(),
+                                sid,
                                 captured.width,
                                 captured.height
                             );
+                            let _ = camera_sid_tx.send(sid);
                         }
                         Err(e) => {
                             let err_msg = format!("Failed to publish CameraFeed track: {}", e);

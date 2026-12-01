@@ -971,7 +971,6 @@ pub async fn start_camera_capture(
         let mut buf = vec![0u8; frame_bytes];
         loop {
             if shutdown.load(Ordering::SeqCst) {
-                let _ = child.kill().await;
                 break;
             }
             match stdout.read_exact(&mut buf).await {
@@ -984,11 +983,12 @@ pub async fn start_camera_capture(
                 }
                 Err(e) => {
                     log_debug!("Camera capture pipe ended for {}: {}", device_path, e);
-                    let _ = child.kill().await;
                     break;
                 }
             }
         }
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(1500), child.wait()).await;
     });
 
     Ok((frame_rx, out_w, out_h))
