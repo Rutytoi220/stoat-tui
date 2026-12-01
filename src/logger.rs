@@ -28,6 +28,28 @@ pub fn init() -> PathBuf {
         let _ = fs::create_dir_all(parent);
     }
 
+    // Rotate/truncate debug.log if it exceeds 5 MB to prevent unbounded OOM growth
+    const MAX_LOG_SIZE: u64 = 5 * 1024 * 1024;
+    if let Ok(metadata) = fs::metadata(&path) {
+        if metadata.len() > MAX_LOG_SIZE {
+            // Keep the last ~8 KB of existing log to preserve trailing entries
+            let tail_size = 8 * 1024;
+            if let Ok(data) = fs::read(&path) {
+                let start = data.len().saturating_sub(tail_size);
+                let _ = fs::write(
+                    &path,
+                    format!(
+                        "=== Log rotated (was {} B, kept last {tail_size} B)\n{}\n",
+                        data.len(),
+                        String::from_utf8_lossy(&data[start..]),
+                    ),
+                );
+            } else {
+                let _ = fs::write(&path, Vec::new());
+            }
+        }
+    }
+
     {
         let mut guard = LOG_PATH.lock().unwrap();
         *guard = Some(path.clone());

@@ -117,6 +117,7 @@ pub struct ActiveCallState {
     pub latest_video_frame: Arc<Mutex<Option<VideoFrameSnapshot>>>,
     pub participants: Vec<VoiceParticipant>,
     pub shutdown: Arc<AtomicBool>,
+    pub camera_active: Arc<AtomicBool>,
     engine_handle: Option<JoinHandle<()>>,
 }
 
@@ -132,11 +133,12 @@ impl ActiveCallState {
             deafened: Arc::new(AtomicBool::new(false)),
             screensharing: Arc::new(AtomicBool::new(false)),
             pending_screen_target: Arc::new(StdMutex::new(None)),
-            show_local_preview: true,
+            show_local_preview: false,
             local_speaking: false,
             latest_video_frame: Arc::new(Mutex::new(None)),
             participants: Vec::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
+            camera_active: Arc::new(AtomicBool::new(false)),
             engine_handle: None,
         }
     }
@@ -193,6 +195,16 @@ impl ActiveCallState {
         let next = !current;
         self.screensharing.store(next, Ordering::SeqCst);
         next
+    }
+
+    pub fn toggle_camera(&mut self) -> bool {
+        let next = !self.camera_active.load(Ordering::SeqCst);
+        self.camera_active.store(next, Ordering::SeqCst);
+        next
+    }
+
+    pub fn is_camera_active(&self) -> bool {
+        self.camera_active.load(Ordering::SeqCst)
     }
 
     pub fn formatted_duration(&self) -> String {
@@ -330,6 +342,7 @@ impl VoiceEngine {
         muted: Arc<AtomicBool>,
         deafened: Arc<AtomicBool>,
         screensharing: Arc<AtomicBool>,
+        camera_active: Arc<AtomicBool>,
         pending_screen_target: Arc<StdMutex<Option<screen::ScreenShareTargetKind>>>,
         frame_slot: Arc<Mutex<Option<VideoFrameSnapshot>>>,
         shutdown: Arc<AtomicBool>,
@@ -489,6 +502,9 @@ impl VoiceEngine {
                 Arc::new(StdMutex::new(HashSet::new()));
             let mut screen_active = false;
             let mut screen_shutdown: Option<Arc<AtomicBool>> = None;
+            let mut camera_running = false;
+            let mut camera_capture_task: Option<JoinHandle<()>> = None;
+            let mut camera_cap_stop: Option<Arc<AtomicBool>> = None;
             let mut screen_task: Option<JoinHandle<()>> = None;
             let mut published_screen_sid: Option<TrackSid> = None;
             let (screen_sid_tx, mut screen_sid_rx) = mpsc::unbounded_channel::<TrackSid>();
@@ -551,6 +567,49 @@ impl VoiceEngine {
                             if slot.as_ref().map(|s| !s.is_remote).unwrap_or(false) {
                                 *slot = None;
                                 let _ = event_tx.try_send(AppEvent::VideoFrameReady);
+                            }
+                        }
+
+                        // Camera capture management
+                        let want_camera = camera_active.load(Ordering::SeqCst);
+                        if want_camera && !camera_running {
+                            camera_running = true;
+                            let cam_stop = Arc::new(AtomicBool::new(false));
+                            camera_cap_stop = Some(cam_stop.clone());
+                            log_info!(
+                                "VoiceEngine: starting local camera capture for channel {}",
+                                channel_id
+                            );
+                            let task = spawn_local_camera_capture(
+                                channel_id.clone(),
+                                room.clone(),
+                                cam_stop.clone(),
+                                camera_active.clone(),
+                                frame_slot.clone(),
+                                active_remote_video_tracks.clone(),
+                                event_tx.clone(),
+                            );
+                            camera_capture_task = Some(task);
+                        } else if !want_camera && camera_running {
+                            log_info!(
+                                "VoiceEngine: stopping local camera capture for channel {}",
+                                channel_id
+                            );
+                            camera_running = false;
+                            if let Some(stop) = camera_cap_stop.take() {
+                                stop.store(true, Ordering::SeqCst);
+                            }
+                            if let Some(task) = camera_capture_task.take() {
+                                task.abort();
+                            }
+                            let slot = frame_slot.blocking_lock();
+                            if slot.as_ref().map(|s| !s.is_remote).unwrap_or(false) {
+                                drop(slot);
+                                let mut slot = frame_slot.lock().await;
+                                *slot = None;
+                                let _ = event_tx.try_send(AppEvent::VideoFrameReady);
+                            } else {
+                                drop(slot);
                             }
                         }
                     }
@@ -991,6 +1050,150 @@ fn spawn_local_screen_share(
     })
 }
 
+/// Spawns a tokio task that captures frames from the V4L2 camera device.
+#[allow(clippy::too_many_arguments)]
+fn spawn_local_camera_capture(
+    channel_id: String,
+    room: Arc<Room>,
+    cam_stop: Arc<AtomicBool>,
+    camera_active_flag: Arc<AtomicBool>,
+    frame_slot: Arc<Mutex<Option<VideoFrameSnapshot>>>,
+    active_remote_video_tracks: Arc<StdMutex<HashSet<String>>>,
+    event_tx: mpsc::Sender<AppEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        // Validate camera device exists before starting capture
+        let cam_devices = screen::discover_camera_devices();
+        if cam_devices.is_empty() {
+            log_error!("No V4L2 camera devices found — cannot start local camera");
+            return;
+        }
+
+        let selected_device = match cam_devices.first() {
+            Some(d) => d.clone(),
+            None => return,
+        };
+
+        // Start capture pipeline (spawns ffmpeg + frame reader task)
+        let mut capture_rx = match screen::start_camera_capture(
+            selected_device,
+            cam_stop.clone(),
+        ).await {
+            Ok((rx, _src_w, _src_h)) => rx,
+            Err(screen::CameraCaptureError::Failed(msg)) => {
+                log_error!("Camera capture failed: {}", msg);
+                return;
+            }
+            Err(screen::CameraCaptureError::NoDevice) => {
+                log_error!("No camera devices available for capture");
+                return;
+            }
+        };
+
+        // First frame triggers NativeVideoSource + LocalVideoTrack creation & publish
+        let mut video_source: Option<NativeVideoSource> = None;
+        let started_at = Instant::now();
+        let mut last_preview_push = Instant::now() - Duration::from_millis(40);
+        let mut fps_window_start = Instant::now();
+        let mut fps_frames = 0u32;
+        let mut current_fps = 0u32;
+
+        while let Some(captured) = capture_rx.recv().await {
+            if cam_stop.load(Ordering::SeqCst) {
+                log_info!("Camera capture stopped for channel {}", channel_id);
+                break;
+            }
+
+            // Create video source & publish track on first frame
+            let source = match video_source {
+                Some(ref src) => src,
+                None => {
+                    let src = NativeVideoSource::new(
+                        VideoResolution {
+                            width: captured.width,
+                            height: captured.height,
+                        },
+                        true,
+                    );
+                    let track = LocalVideoTrack::create_video_track(
+                        "camera",
+                        RtcVideoSource::Native(src.clone()),
+                    );
+                    let opts = TrackPublishOptions {
+                        source: TrackSource::Camera,
+                        ..Default::default()
+                    };
+                    match room
+                        .local_participant()
+                        .publish_track(LocalTrack::Video(track), opts)
+                        .await
+                    {
+                        Ok(pub_ref) => {
+                            log_info!(
+                                "Camera capture: published track sid={} ({}x{})",
+                                pub_ref.sid(),
+                                captured.width,
+                                captured.height
+                            );
+                        }
+                        Err(e) => {
+                            let err_msg = format!("Failed to publish CameraFeed track: {}", e);
+                            log_error!("{}", err_msg);
+                            camera_active_flag.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                    camera_active_flag.store(true, Ordering::SeqCst);
+                    video_source = Some(src);
+                    video_source.as_ref().unwrap()
+                }
+            };
+
+            // Convert captured YUV frame to I420 buffer for WebRTC
+            let Some(i420_buf) = rgba_to_i420_buffer(&captured.rgba, captured.width, captured.height) else {
+                continue;
+            };
+
+            let video_frame = VideoFrame {
+                rotation: VideoRotation::VideoRotation0,
+                timestamp_us: started_at.elapsed().as_micros() as i64,
+                frame_metadata: None,
+                buffer: i420_buf,
+            };
+            source.capture_frame(&video_frame);
+
+            // FPS tracking (every 1 second)
+            fps_frames += 1;
+            let elapsed = fps_window_start.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                current_fps = ((fps_frames as f64 / elapsed.as_secs_f64()).round() as u32).max(1);
+                fps_frames = 0;
+                fps_window_start = Instant::now();
+            } else if current_fps == 0 {
+                current_fps = 1;
+            }
+
+            // Throttled preview push to UI frame slot (only during active group call)
+            let has_remote_video = active_remote_video_tracks
+                .lock()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            if has_remote_video && last_preview_push.elapsed() >= Duration::from_millis(40) {
+                if let Some(rgba_img) = RgbaImage::from_raw(captured.width, captured.height, captured.rgba.clone()) {
+                    last_preview_push = Instant::now();
+                    *frame_slot.lock().await = Some(VideoFrameSnapshot {
+                        image: DynamicImage::ImageRgba8(rgba_img),
+                        owner_id: "You".to_string(),
+                        fps: current_fps,
+                        is_remote: false,
+                    });
+                    let _ = event_tx.try_send(AppEvent::VideoFrameReady);
+                }
+            }
+        }
+    })
+}
+
 fn spawn_remote_video_reader(
     track_sid: String,
     owner_id: String,
@@ -1012,6 +1215,7 @@ fn spawn_remote_video_reader(
                 break;
             }
 
+            let target_fps = 30u32;
             fps_frames += 1;
             let elapsed = fps_window_start.elapsed();
             if elapsed >= Duration::from_secs(1) {
@@ -1019,11 +1223,15 @@ fn spawn_remote_video_reader(
                 fps_frames = 0;
                 fps_window_start = Instant::now();
             } else if current_fps == 0 {
-                current_fps = 1;
+                current_fps = target_fps;
             }
 
-            // Throttle UI frame conversions to ~20 FPS
-            if last_ui_push.elapsed() < Duration::from_millis(45) {
+            // Dynamic framerate throttle: use the rolling 1s FPS window to calculate
+            // a per-frame delay that adapts in real time (min delay is target_fps, so
+            // delivery never exceeds ~target_fps frames/sec even during bursts).
+            let frame_delta_ms = current_fps.max(target_fps) - target_fps + 1;
+            let delay = frame_delta_ms.max(33);
+            if last_ui_push.elapsed() < Duration::from_millis(delay as u64) {
                 continue;
             }
             last_ui_push = Instant::now();

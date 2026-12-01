@@ -229,6 +229,7 @@ impl<'a> Widget for StatusBar<'a> {
                 hints.push(("d", "Deafen".into(), Color::Rgb(200, 200, 220)));
                 hints.push(("s", "Share".into(), Color::Rgb(200, 200, 220)));
                 hints.push(("f", "Full".into(), Color::Rgb(200, 200, 220)));
+                hints.push(("v", "Cam".into(), Color::Rgb(200, 200, 220)));
             } else {
                 hints.push(("c", "Call".into(), theme.primary));
                 hints.push(("u", "Upload".into(), Color::Rgb(200, 200, 220)));

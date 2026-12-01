@@ -695,11 +695,26 @@ impl App {
                     }
                 }
             }
+            AppEvent::CameraStarted { channel_id } => {
+                self.state.set_status(format!("Camera started [{}]", channel_id));
+            }
+            AppEvent::CameraStopped { channel_id } => {
+                self.state.set_status(format!("Camera stopped [{}]", channel_id));
+            }
             AppEvent::ScreenShareFailed { channel_id, error } => {
                 log_error!("Screen share failed in {}: {}", channel_id, error);
+                let camera_active = if let Some(ref call) = self.state.active_call {
+                    call.is_camera_active()
+                } else {
+                    false
+                };
                 if let Some(ref mut call) = self.state.active_call {
                     if call.channel_id == channel_id {
                         call.screensharing.store(false, std::sync::atomic::Ordering::SeqCst);
+                        // Reset local preview when screen share fails and camera is not active
+                        if !camera_active {
+                            call.show_local_preview = false;
+                        }
                     }
                 }
                 let clean = crate::ui::components::status_bar::sanitize_status_text(&format!(
@@ -2135,12 +2150,12 @@ impl App {
                         return;
                     }
                 }
-                KeyCode::Char('v') => {
-                    if let Some(ref mut call) = self.state.active_call {
-                        let shown = call.toggle_local_preview();
-                        self.state.set_status(if shown { "Local screen preview ON" } else { "Local screen preview OFF" });
-                        return;
-                    }
+                // NOTE: 'v' is exclusively the webcam toggle and MUST NOT be conflated with screen share ('s').
+                // Alt+V (handled above at ~line 2015) toggles local screen preview, not this key.
+                KeyCode::Char('v') if self.state.active_call.is_some() => {
+                    let active = self.state.active_call.as_mut().unwrap().toggle_camera();
+                    self.state.set_status(if active { "Camera started" } else { "Camera stopped" });
+                    return;
                 }
                 KeyCode::Char('u') => {
                     self.open_image_upload();
@@ -3692,6 +3707,7 @@ impl App {
 
         let muted = call.muted.clone();
         let deafened = call.deafened.clone();
+        let camera_active = call.camera_active.clone();
         let screensharing = call.screensharing.clone();
         let pending_screen_target = call.pending_screen_target.clone();
         let latest_video_frame = call.latest_video_frame.clone();
@@ -3757,6 +3773,7 @@ impl App {
                 join_res.token,
                 muted,
                 deafened,
+                camera_active,
                 screensharing,
                 pending_screen_target,
                 latest_video_frame,
