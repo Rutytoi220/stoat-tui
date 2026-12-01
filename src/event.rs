@@ -53,6 +53,8 @@ pub enum AppEvent {
     LivekitUrlResolved(String),
     LivekitNodeResolved { node_name: String, url: Option<String> },
     PickerResolved(std::sync::Arc<ratatui_image::picker::Picker>),
+    CameraStarted { channel_id: String },
+    CameraStopped { channel_id: String },
     ServerMembersFetched { server_id: String, members: Vec<Member>, users: Vec<User> },
     UserProfileFetched { user_id: String, profile: UserProfile },
     UserProfileUpdated { account_id: String, user: User },

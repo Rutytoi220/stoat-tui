@@ -110,6 +110,16 @@ impl<'a> Widget for ChatFeed<'a> {
         let parser = MarkdownParser::default();
         let is_compact = area.width < 24 || area.height < 8;
 
+        // Detect chat panel height change — if the visible area height shifted,
+        // any Kitty graphics from the previous layout may have ghosted into view.
+        let was_height_changed = area.height != self.state.last_chat_area_height;
+        if was_height_changed {
+            if let Some(cache) = self.state.image_cache.as_mut() {
+                cache.remove_matching("attachment_");
+            }
+        }
+        self.state.last_chat_area_height = area.height;
+
         // Fill background
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
@@ -480,13 +490,19 @@ impl<'a> Widget for ChatFeed<'a> {
                     if img_screen_y + img_h <= area.bottom() {
                         let max_img_w = (area.width.saturating_sub(8)).min(60);
                         if max_img_w >= 2 && img_h >= 1 {
-                            let img_rect = Rect {
-                                x: area.left() + 4,
-                                y: img_screen_y,
-                                width: max_img_w,
-                                height: img_h,
-                            };
+                            // Clamp width so the rect never overflows right edge of chat panel
+                        let clamped_w = max_img_w.min(area.right().saturating_sub(area.left()).saturating_sub(4));
+                        let img_x = area.left() + 4;
+                        let img_rect = Rect {
+                            x: img_x,
+                            y: img_screen_y,
+                            width: clamped_w as u16,
+                            height: img_h,
+                        };
 
+                        // Only render if rect is valid and within chat panel bounds
+                        if img_rect.width >= 2 && img_rect.height >= 1
+                            && img_rect.left() < area.right() && img_rect.top() < area.bottom() {
                             for iy in img_rect.top()..img_rect.bottom() {
                                 for ix in img_rect.left()..img_rect.right() {
                                     crate::ui::put_cell(buf, area, ix, iy, ' ', Style::default().bg(Color::Rgb(30, 30, 35)));
@@ -494,6 +510,7 @@ impl<'a> Widget for ChatFeed<'a> {
                             }
 
                             self.state.deferred_image_renders.push((img_rect, key.clone()));
+                        }
                         }
                     }
 

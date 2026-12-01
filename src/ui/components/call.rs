@@ -106,6 +106,7 @@ impl<'a> Widget for CallStage<'a> {
             is_muted,
             is_deafened,
             is_screensharing,
+            camera_active,
             show_local_preview,
             local_speaking,
             participants,
@@ -136,6 +137,7 @@ impl<'a> Widget for CallStage<'a> {
                     call.is_muted(),
                     call.is_deafened(),
                     call.is_screensharing(),
+                    call.is_camera_active(),
                     call.show_local_preview,
                     call.local_speaking,
                     call.participants.clone(),
@@ -329,8 +331,29 @@ impl<'a> Widget for CallStage<'a> {
             ));
         }
 
+        // Camera pill (always rendered beside screen share in expanded mode)
+        let mut camera_spans = Vec::new();
+        if camera_active {
+            camera_spans.push(Span::styled(
+                " [ 📷 CAM ] ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Rgb(52, 180, 90))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            camera_spans.push(Span::styled(
+                " [ 📷 ] ",
+                Style::default()
+                    .fg(Color::Rgb(165, 170, 185))
+                    .bg(Color::Rgb(38, 40, 50)),
+            ));
+        }
+
         let mut combined_spans = status_spans.clone();
         combined_spans.extend(screen_spans.iter().cloned());
+        combined_spans.push(Span::raw(" "));
+        combined_spans.extend(camera_spans);
         let combined_line = Line::from(combined_spans);
 
         // When video is active (expanded 16+ row stage), allow 2 header rows so the full streaming badge isn't clipped;
@@ -386,7 +409,21 @@ impl<'a> Widget for CallStage<'a> {
                     Style::default().fg(Color::White).bg(Color::Rgb(52, 56, 72)),
                 ));
             }
+            // Always show camera status pill: green when active, grey/muted when off
+            icon_spans.push(Span::raw(" "));
+            icon_spans.push(if camera_active {
+                Span::styled(
+                    "[ 📷 CAM ]",
+                    Style::default().fg(Color::Black).bg(Color::Rgb(52, 180, 90)).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    "[ 📷 ]",
+                    Style::default().fg(Color::Rgb(165, 170, 185)).bg(Color::Rgb(38, 40, 50)),
+                )
+            });
             if self.state.call_fullscreen {
+                icon_spans.push(Span::raw(" "));
                 icon_spans.push(Span::raw(" "));
                 icon_spans.push(Span::styled(
                     "[ ⛶ ]",

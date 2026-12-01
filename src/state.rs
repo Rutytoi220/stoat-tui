@@ -247,6 +247,9 @@ pub struct AppState {
     pub rect_member_toggle: Rect,
     pub rect_command_palette: Rect,
 
+    // Chat panel height tracking for stale Kitty image cleanup
+    pub last_chat_area_height: u16,
+
     // Login Modal Hit-Testing
     pub rect_login_tabs: Vec<(LoginTab, Rect)>,
     pub rect_login_fields: Vec<(usize, Rect)>,
@@ -400,6 +403,7 @@ impl AppState {
             image_cache: None,
             image_fetch_tx: None,
             deferred_image_renders: Vec::new(),
+            last_chat_area_height: 0,
 
             rect_rail: Rect::default(),
             rect_server_items: Vec::new(),
