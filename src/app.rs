@@ -734,11 +734,15 @@ impl App {
             AppEvent::ScreenShareSelectTarget { channel_id, targets } => {
                 if let Some(ref mut call) = self.state.active_call {
                     if call.channel_id == channel_id {
-                        call.screensharing.store(false, std::sync::atomic::Ordering::SeqCst);
+                        call.screensharing
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                        self.state.screen_picker_mode = crate::state::ScreenPickerMode::ScreenShare;
                         self.state.screen_picker_targets = targets;
+                        self.state.camera_picker_targets.clear();
                         self.state.screen_picker_selected = 0;
                         self.state.show_screen_picker_modal = true;
-                        self.state.set_status("Select a monitor or window to share");
+                        self.state
+                            .set_status("Select a monitor or window to share");
                     }
                 }
             }
@@ -1385,9 +1389,14 @@ impl App {
             return;
         }
 
-        // 1b. If Screen Share Source Picker Modal is open
+        // 1b. If Source Picker Modal is open (Screen Share or Camera)
         if self.state.show_screen_picker_modal {
-            let count = self.state.screen_picker_targets.len();
+            let is_camera = self.state.screen_picker_mode == crate::state::ScreenPickerMode::Camera;
+            let count = if is_camera {
+                self.state.camera_picker_targets.len()
+            } else {
+                self.state.screen_picker_targets.len()
+            };
             let idx = if count > 0 {
                 self.state.screen_picker_selected.min(count - 1)
             } else {
@@ -1397,7 +1406,12 @@ impl App {
                 KeyCode::Esc => {
                     self.state.show_screen_picker_modal = false;
                     self.state.screen_picker_targets.clear();
-                    self.state.set_status("Screen share cancelled");
+                    self.state.camera_picker_targets.clear();
+                    self.state.set_status(if is_camera {
+                        "Camera selection cancelled"
+                    } else {
+                        "Screen share cancelled"
+                    });
                 }
                 KeyCode::Up | KeyCode::Char('k') if count > 0 => {
                     self.state.screen_picker_selected = if idx == 0 { count - 1 } else { idx - 1 };
@@ -1406,15 +1420,37 @@ impl App {
                     self.state.screen_picker_selected = (idx + 1) % count;
                 }
                 KeyCode::Enter if count > 0 => {
-                    let chosen = self.state.screen_picker_targets[idx].clone();
-                    self.state.show_screen_picker_modal = false;
-                    self.state.screen_picker_targets.clear();
-                    if let Some(ref mut call) = self.state.active_call {
-                        if let Ok(mut slot) = call.pending_screen_target.lock() {
-                            *slot = Some(chosen.kind);
+                    if is_camera {
+                        let chosen = self.state.camera_picker_targets[idx].clone();
+                        self.state.show_screen_picker_modal = false;
+                        self.state.camera_picker_targets.clear();
+                        self.state.screen_picker_targets.clear();
+                        if let Some(ref mut call) = self.state.active_call {
+                            if let Ok(mut slot) = call.pending_camera_device.lock() {
+                                *slot = Some(chosen.path.clone());
+                            }
+                            call.camera_active
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            call.show_local_preview = true;
+                            self.state.set_status(format!(
+                                "Camera starting: {} ({})",
+                                chosen.name, chosen.path
+                            ));
                         }
-                        call.screensharing.store(true, std::sync::atomic::Ordering::SeqCst);
-                        self.state.set_status(format!("Screen sharing started: {}", chosen.label));
+                    } else {
+                        let chosen = self.state.screen_picker_targets[idx].clone();
+                        self.state.show_screen_picker_modal = false;
+                        self.state.screen_picker_targets.clear();
+                        self.state.camera_picker_targets.clear();
+                        if let Some(ref mut call) = self.state.active_call {
+                            if let Ok(mut slot) = call.pending_screen_target.lock() {
+                                *slot = Some(chosen.kind);
+                            }
+                            call.screensharing
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            self.state
+                                .set_status(format!("Screen sharing started: {}", chosen.label));
+                        }
                     }
                 }
                 _ => {}
@@ -2012,13 +2048,7 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Char('v') | KeyCode::Char('V') => {
-                    if let Some(ref mut call) = self.state.active_call {
-                        let shown = call.toggle_local_preview();
-                        self.state.set_status(if shown { "Local screen preview ON" } else { "Local screen preview OFF" });
-                    }
-                    return;
-                }
+
                 KeyCode::Char('u') | KeyCode::Char('U') => {
                     self.open_image_upload();
                     return;
@@ -2150,11 +2180,9 @@ impl App {
                         return;
                     }
                 }
-                // NOTE: 'v' is exclusively the webcam toggle and MUST NOT be conflated with screen share ('s').
-                // Alt+V (handled above at ~line 2015) toggles local screen preview, not this key.
-                KeyCode::Char('v') if self.state.active_call.is_some() => {
-                    let active = self.state.active_call.as_mut().unwrap().toggle_camera();
-                    self.state.set_status(if active { "Camera started" } else { "Camera stopped" });
+                // NOTE: 'v'/'V' is exclusively the webcam toggle and MUST NOT be conflated with screen share ('s').
+                KeyCode::Char('v') | KeyCode::Char('V') if self.state.active_call.is_some() => {
+                    self.toggle_camera();
                     return;
                 }
                 KeyCode::Char('u') => {
@@ -3657,6 +3685,33 @@ impl App {
         self.disconnect_active_call(true).await;
     }
 
+    pub fn toggle_camera(&mut self) {
+        let Some(ref mut call) = self.state.active_call else {
+            return;
+        };
+        if call.is_camera_active() {
+            call.camera_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            call.show_local_preview = false;
+            self.state.set_status("Camera stopped");
+            return;
+        }
+
+        let devices = crate::voice::screen::discover_camera_devices();
+        if devices.is_empty() {
+            self.state
+                .set_status("No V4L2 capture devices found for camera");
+            return;
+        }
+
+        self.state.screen_picker_mode = crate::state::ScreenPickerMode::Camera;
+        self.state.camera_picker_targets = devices;
+        self.state.screen_picker_targets.clear();
+        self.state.screen_picker_selected = 0;
+        self.state.show_screen_picker_modal = true;
+        self.state.set_status("Select a camera source");
+    }
+
     pub async fn toggle_call(&mut self) {
         if self.state.active_call.is_some() {
             crate::voice::sounds::play_leave_sound();
@@ -3710,6 +3765,7 @@ impl App {
         let camera_active = call.camera_active.clone();
         let screensharing = call.screensharing.clone();
         let pending_screen_target = call.pending_screen_target.clone();
+        let pending_camera_device = call.pending_camera_device.clone();
         let latest_video_frame = call.latest_video_frame.clone();
         let shutdown = call.shutdown.clone();
 
@@ -3773,9 +3829,10 @@ impl App {
                 join_res.token,
                 muted,
                 deafened,
-                camera_active,
                 screensharing,
+                camera_active,
                 pending_screen_target,
+                pending_camera_device,
                 latest_video_frame,
                 shutdown,
                 app_tx,

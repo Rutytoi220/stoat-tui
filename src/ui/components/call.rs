@@ -289,11 +289,17 @@ impl<'a> Widget for CallStage<'a> {
                 let _ = self.state.resolve_user(&snap.owner_id);
                 self.state.resolve_call_participant_name(&snap.owner_id)
             };
+            let is_camera_stream = camera_active && !is_screensharing;
+            let (banner_icon, banner_label, banner_bg) = if is_camera_stream && !snap.is_remote {
+                ("📷", "CAMERA", Color::Rgb(52, 180, 90))
+            } else {
+                ("🖥", "STREAMING", Color::Rgb(255, 180, 40))
+            };
             screen_spans.push(Span::styled(
-                format!(" [ 🖥 STREAMING • {}fps • {} ] ", snap.fps, owner_name),
+                format!(" [ {} {} • {}fps • {} ] ", banner_icon, banner_label, snap.fps, owner_name),
                 Style::default()
                     .fg(Color::Black)
-                    .bg(Color::Rgb(255, 180, 40))
+                    .bg(banner_bg)
                     .add_modifier(Modifier::BOLD),
             ));
             if is_screensharing && !snap.is_remote {
@@ -353,7 +359,7 @@ impl<'a> Widget for CallStage<'a> {
         let mut combined_spans = status_spans.clone();
         combined_spans.extend(screen_spans.iter().cloned());
         combined_spans.push(Span::raw(" "));
-        combined_spans.extend(camera_spans);
+        combined_spans.extend(camera_spans.clone());
         let combined_line = Line::from(combined_spans);
 
         // When video is active (expanded 16+ row stage), allow 2 header rows so the full streaming badge isn't clipped;
@@ -362,8 +368,11 @@ impl<'a> Widget for CallStage<'a> {
             buf.set_line(inner.left(), inner.top(), &combined_line, inner.width);
             1
         } else if active_video.is_some() && inner.height >= 3 {
-            let row1 = Line::from(status_spans);
-            let row2 = Line::from(screen_spans);
+            let mut row1_spans = status_spans.clone();
+            row1_spans.push(Span::raw(" "));
+            row1_spans.extend(camera_spans.clone());
+            let row1 = Line::from(row1_spans);
+            let row2 = Line::from(screen_spans.clone());
             buf.set_line(inner.left(), inner.top(), &row1, inner.width);
             buf.set_line(inner.left(), inner.top() + 1, &row2, inner.width);
             2
@@ -387,9 +396,15 @@ impl<'a> Widget for CallStage<'a> {
                 Span::raw(" "),
             ];
             if let Some(ref snap) = active_video {
+                let is_camera_stream = camera_active && !is_screensharing && !snap.is_remote;
+                let (banner_icon, banner_label, banner_bg) = if is_camera_stream {
+                    ("📷", "CAMERA", Color::Rgb(52, 180, 90))
+                } else {
+                    ("🖥", "STREAMING", Color::Rgb(255, 180, 40))
+                };
                 icon_spans.push(Span::styled(
-                    format!("[ 🖥 STREAMING • {}fps • {} ]", snap.fps, self.state.resolve_call_participant_name(&snap.owner_id)),
-                    Style::default().fg(Color::Black).bg(Color::Rgb(255, 180, 40)).add_modifier(Modifier::BOLD),
+                    format!("[ {} {} • {}fps • {} ]", banner_icon, banner_label, snap.fps, self.state.resolve_call_participant_name(&snap.owner_id)),
+                    Style::default().fg(Color::Black).bg(banner_bg).add_modifier(Modifier::BOLD),
                 ));
             } else if is_screensharing {
                 icon_spans.push(Span::styled(
@@ -456,7 +471,7 @@ impl<'a> Widget for CallStage<'a> {
                 .map(|c| c.contains("active_call_video"))
                 .unwrap_or(false);
             if has_cached {
-                let (video_rect, strip_y_opt) = if body_area.height >= 4 {
+                let (container_rect, strip_y_opt) = if body_area.height >= 4 {
                     (
                         Rect {
                             x: body_area.left(),
@@ -469,6 +484,29 @@ impl<'a> Widget for CallStage<'a> {
                 } else {
                     (body_area, None)
                 };
+
+                // Opaque background fill to prevent Kitty bleed-through on transparent cells.
+                Block::default()
+                    .style(Style::default().bg(self.state.theme.bg_surface))
+                    .render(container_rect, buf);
+
+                let (img_w, img_h) = active_video
+                    .as_ref()
+                    .map(|s| (s.image.width().max(1), s.image.height().max(1)))
+                    .unwrap_or((16, 9));
+                let c_w = container_rect.width.max(1) as u32;
+                let c_h = container_rect.height.max(1) as u32;
+                let scale = (c_w as f64 / img_w as f64)
+                    .min(c_h as f64 / img_h as f64)
+                    .min(1.0);
+                let mut fit_w = ((img_w as f64 * scale).round() as u16).max(1).min(container_rect.width);
+                let mut fit_h = ((img_h as f64 * scale).round() as u16).max(1).min(container_rect.height);
+                if fit_w == 0 { fit_w = 1; }
+                if fit_h == 0 { fit_h = 1; }
+                let fit_x = container_rect.left() + container_rect.width.saturating_sub(fit_w) / 2;
+                let fit_y = container_rect.top() + container_rect.height.saturating_sub(fit_h) / 2;
+                let video_rect = Rect { x: fit_x, y: fit_y, width: fit_w, height: fit_h };
+
                 self.state
                     .deferred_image_renders
                     .push((video_rect, "active_call_video".to_string()));
@@ -487,12 +525,29 @@ impl<'a> Widget for CallStage<'a> {
                     };
                     sx = crate::ui::write_str(buf, body_area, sx, strip_y, &format!("[{}]", self_tag), self_style);
                     let cur_uid = self.state.current_user.as_ref().map(|u| u.id.as_str());
+                    let local_names: Vec<String> = [
+                        self.state.current_user.as_ref().map(|u| u.name().to_string()),
+                        self.state.current_user.as_ref().map(|u| u.username.clone()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                    let mut seen_strip = std::collections::HashSet::new();
+                    if let Some(uid) = cur_uid {
+                        seen_strip.insert(uid.to_string());
+                    }
                     for p in &participants {
                         let nid = crate::voice::normalize_livekit_identity(&p.user_id);
-                        if nid.is_empty() || nid == "caller" || Some(nid.as_str()) == cur_uid {
+                        if nid.is_empty() || nid == "caller" || Some(nid.as_str()) == cur_uid || !seen_strip.insert(nid.clone()) {
                             continue;
                         }
                         let name = self.state.resolve_call_participant_name(&nid);
+                        let name_l = name.trim().to_ascii_lowercase();
+                        if local_names.iter().any(|n| n == &name_l) {
+                            continue;
+                        }
                         let p_style = if p.is_speaking {
                             Style::default().fg(Color::Rgb(35, 165, 90)).add_modifier(Modifier::BOLD)
                         } else {
@@ -566,6 +621,16 @@ impl<'a> Widget for CallStage<'a> {
             }
         }
 
+        let local_names: Vec<String> = [
+            self.state.current_user_for_account(&call_account_id).map(|u| u.name().to_string()),
+            self.state.current_user_for_account(&call_account_id).map(|u| u.username.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
         for p in merged_remote {
             if p.is_local {
                 continue;
@@ -581,6 +646,10 @@ impl<'a> Widget for CallStage<'a> {
             };
             let _ = self.state.resolve_user_in_account(p_acc, &norm_id);
             let name = self.state.resolve_call_participant_name(&norm_id);
+            let name_l = name.trim().to_ascii_lowercase();
+            if local_names.iter().any(|n| n == &name_l) {
+                continue;
+            }
             cards.push(CardParticipant {
                 user_id: norm_id,
                 display_name: name,

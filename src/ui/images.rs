@@ -4,8 +4,14 @@ use ratatui_image::protocol::StatefulProtocol;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+struct CachedImage {
+    protocol: StatefulProtocol,
+    width: u32,
+    height: u32,
+}
+
 pub struct ImageCache {
-    protocols: HashMap<String, StatefulProtocol>,
+    protocols: HashMap<String, CachedImage>,
     lru_order: VecDeque<String>,
     pending_fetches: HashSet<String>,
     max_capacity: usize,
@@ -25,20 +31,22 @@ impl ImageCache {
 
     pub fn set_picker(&mut self, picker: Arc<Picker>) {
         self.picker = picker;
-        // Re-encode cached protocols cleanly only if protocol changed; future inserts use the new picker
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut StatefulProtocol> {
         if self.protocols.contains_key(key) {
-            // Touch key in LRU order
             if let Some(pos) = self.lru_order.iter().position(|k| k == key) {
                 let item = self.lru_order.remove(pos).unwrap();
                 self.lru_order.push_back(item);
             }
-            self.protocols.get_mut(key)
+            self.protocols.get_mut(key).map(|c| &mut c.protocol)
         } else {
             None
         }
+    }
+
+    pub fn dimensions(&self, key: &str) -> Option<(u32, u32)> {
+        self.protocols.get(key).map(|c| (c.width, c.height))
     }
 
     pub fn contains(&self, key: &str) -> bool {
@@ -59,9 +67,10 @@ impl ImageCache {
             self.lru_order.remove(pos);
         }
 
-        let stateful = self.picker.new_resize_protocol(dyn_img);
+        let width = dyn_img.width().max(1);
+        let height = dyn_img.height().max(1);
+        let protocol = self.picker.new_resize_protocol(dyn_img);
 
-        // Evict LRU if capacity exceeded
         while self.protocols.len() >= self.max_capacity && !self.protocols.contains_key(&key) {
             if let Some(oldest) = self.lru_order.pop_front() {
                 self.protocols.remove(&oldest);
@@ -71,7 +80,14 @@ impl ImageCache {
         }
 
         self.lru_order.push_back(key.clone());
-        self.protocols.insert(key, stateful);
+        self.protocols.insert(
+            key,
+            CachedImage {
+                protocol,
+                width,
+                height,
+            },
+        );
     }
 
     pub fn remove(&mut self, key: &str) {

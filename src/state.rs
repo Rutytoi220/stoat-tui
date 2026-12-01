@@ -107,6 +107,12 @@ pub enum LoginTab {
     Demo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenPickerMode {
+    ScreenShare,
+    Camera,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginStep {
     Credentials,
@@ -152,7 +158,9 @@ pub struct AppState {
     pub pending_presence_update: Option<(String, String, Presence, Option<String>, std::time::Instant)>,
 
     pub show_screen_picker_modal: bool,
+    pub screen_picker_mode: ScreenPickerMode,
     pub screen_picker_targets: Vec<crate::voice::screen::ScreenShareTarget>,
+    pub camera_picker_targets: Vec<crate::voice::screen::CameraDevice>,
     pub screen_picker_selected: usize,
 
     pub show_friends_modal: bool,
@@ -322,7 +330,9 @@ impl AppState {
             pending_presence_update: None,
 
             show_screen_picker_modal: false,
+            screen_picker_mode: ScreenPickerMode::ScreenShare,
             screen_picker_targets: Vec::new(),
+            camera_picker_targets: Vec::new(),
             screen_picker_selected: 0,
 
             show_friends_modal: false,

@@ -644,10 +644,10 @@ async fn grab_grim_frame_async(target: &ScreenShareTargetKind) -> Result<Capture
 }
 
 /// Represents a discovered V4L2 camera device.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CameraDevice {
-    pub path: String,   // e.g. "/dev/video1"
-    pub name: String,   // V4L2 device name
+    pub path: String, // e.g. "/dev/video0"
+    pub name: String, // human-readable device name
 }
 
 /// Error type for camera capture operations.
@@ -658,56 +658,123 @@ pub enum CameraCaptureError {
 }
 
 /// Discovers available V4L2 camera devices under `/dev/video*`.
-/// Returns them sorted by device number for consistent ordering.
+/// Filters out metadata-only nodes via sysfs name and includes human-readable names.
 pub fn discover_camera_devices() -> Vec<CameraDevice> {
     let mut cameras = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/dev") else {
+        return cameras;
+    };
 
-    if let Ok(entries) = std::fs::read_dir("/dev") {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("video") || name.len() < 5 {
+    for entry in entries.filter_map(|e| e.ok()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("video") {
+            continue;
+        }
+        let Some(num_str) = name.strip_prefix("video") else {
+            continue;
+        };
+        if num_str.is_empty() || !num_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let path = format!("/dev/{}", name);
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_char_device() {
+            continue;
+        }
+
+        let sysfs_name_path = format!("/sys/class/video4linux/{}/name", name);
+        let sysfs_name = std::fs::read_to_string(&sysfs_name_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Filter metadata-only nodes: common metadata node names include "pispbe" or "metadata"
+        if let Some(ref n) = sysfs_name {
+            let nl = n.to_ascii_lowercase();
+            if nl.contains("metadata") || nl.contains("pispbe") {
                 continue;
             }
-            let numeric: u32 = match name[5..].parse() {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
-            let full_path = format!("/dev/{}", name);
-            if std::fs::metadata(&full_path).is_ok() {
-                if let Ok(ft) = entry.file_type() {
-                    if ft.is_char_device() {
-                        // Check via sysfs that this is a real camera (not metadata-only node like /dev/video19+)
-                        let sysfs_hwpath = format!("/sys/class/video4linux/{}/device/phy_node", name);
-                        let is_metadata_only = if let Ok(phy) = std::fs::read_to_string(&sysfs_hwpath) {
-                            // Nodes with empty or "platform" phy nodes are often metadata-only V4L2 bridges
-                            phy.trim().is_empty() || phy.contains("platform")
-                        } else {
-                            false
-                        };
+        }
 
-                        if is_metadata_only {
-                            continue;
-                        }
+        // Also skip nodes without video capture capability when v4l2-ctl is available.
+        if let Some(caps) = v4l2_device_caps(&path) {
+            let caps_l = caps.to_ascii_lowercase();
+            let has_capture = caps_l.contains("video capture");
+            let has_metadata = caps_l.contains("metadata capture") && !has_capture;
+            if !has_capture || has_metadata {
+                continue;
+            }
+        } else if sysfs_name.is_none() {
+            // No sysfs name and no v4l2-ctl info - skip uncertain node.
+            continue;
+        }
 
-                        if let Some(device_name) = get_v4l2_device_name(&full_path) {
-                            // Prioritize /dev/video0 by inserting at the front instead of appending
-                            if numeric == 0 && !cameras.is_empty() {
-                                cameras.insert(0, CameraDevice {
-                                    path: full_path,
-                                    name: device_name.trim().to_string(),
-                                });
-                            } else {
-                                cameras.push(CameraDevice {
-                                    path: full_path,
-                                    name: device_name.trim().to_string(),
-                                });
+        let display_name = sysfs_name.unwrap_or_else(|| name.clone());
+        cameras.push(CameraDevice {
+            path,
+            name: display_name,
+        });
+    }
+
+    cameras.sort_by(|a, b| {
+        let na = a
+            .path
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.strip_prefix("video"))
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        let nb = b
+            .path
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.strip_prefix("video"))
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        na.cmp(&nb)
+    });
+    cameras.dedup_by(|a, b| a.path == b.path);
+    cameras
+}
+
+fn v4l2_device_caps(device_path: &str) -> Option<String> {
+    let output = Command::new("v4l2-ctl")
+        .args(["--device", device_path, "--all"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Parses `/dev/videoN` path into a CameraDevice label used by UI.
+pub fn camera_device_label(device: &CameraDevice) -> String {
+    format!("Camera: {} ({})", device.name, device.path)
+}
+
+/// Probe V4L2 device native resolution via v4l2-ctl --get-fmt-video, fallback ffprobe.
+pub fn probe_v4l2_resolution(device_path: &str) -> Option<(u32, u32)> {
+    if let Ok(out) = Command::new("v4l2-ctl")
+        .args(["--device", device_path, "--get-fmt-video"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("Width/Height") {
+                    // "Width/Height      : 1280/720"
+                    if let Some(val) = rest.split(':').nth(1) {
+                        let val = val.trim();
+                        if let Some((w, h)) = val.split_once('/') {
+                            if let (Ok(w), Ok(h)) =
+                                (w.trim().parse::<u32>(), h.trim().parse::<u32>())
+                            {
+                                if w > 0 && h > 0 {
+                                    return Some((w, h));
+                                }
                             }
-                        } else if numeric == 0 {
-                            // /dev/video0 with no v4l2-ctl output — accept as fallback (e.g. VIRTIO)
-                            cameras.insert(0, CameraDevice {
-                                path: full_path.clone(),
-                                name: format!("/{}", name),
-                            });
                         }
                     }
                 }
@@ -715,246 +782,216 @@ pub fn discover_camera_devices() -> Vec<CameraDevice> {
         }
     }
 
-    cameras.sort_by(|a, b| {
-        let na = a.path.split('/').last().unwrap_or("").parse::<u32>().unwrap_or(0);
-        let nb = b.path.split('/').last().unwrap_or("").parse::<u32>().unwrap_or(0);
-        na.cmp(&nb)
-    });
-    cameras
-}
-
-/// Queries the V4L2 device name using v4l2-ctl --info.
-fn get_v4l2_device_name(device_path: &str) -> Option<String> {
-    let output = tokio::task::block_in_place(|| {
-        std::process::Command::new("v4l2-ctl")
-            .args(["--device", device_path, "--info"])
-            .output()
-    })
-    .ok()?;
-
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Some(name) = line.strip_prefix("driver: ") {
-            return Some(name.trim().to_string());
+    if let Ok(out) = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "v4l2",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
+            device_path,
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if let Some((w, h)) = val.split_once('x') {
+                if let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
+                    if w > 0 && h > 0 {
+                        return Some((w, h));
+                    }
+                }
+            }
         }
     }
     None
 }
 
-/// Finds the camera's native resolution via ffmpeg probing.
-fn find_camera_resolution(device_path: &str) -> (u32, u32) {
-    let output = tokio::task::block_in_place(|| {
-        std::process::Command::new("ffprobe")
-            .args([
-                "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=width,height",
-                "-of", "csv=p=0:s=x",
-                device_path,
-            ])
-            .output()
-    }).ok();
+/// Compute ffmpeg scale filter output dimensions (decrease to fit 1280x720, keep aspect, even).
+pub fn camera_output_dimensions(src_w: u32, src_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (640, 480);
+    }
+    let max_w = MAX_CAPTURE_WIDTH.min(1280);
+    let max_h = MAX_CAPTURE_HEIGHT.min(720);
+    let scale = (max_w as f64 / src_w as f64)
+        .min(max_h as f64 / src_h as f64)
+        .min(1.0);
+    let mut w = ((src_w as f64 * scale).round() as u32).max(2);
+    let mut h = ((src_h as f64 * scale).round() as u32).max(2);
+    if w % 2 != 0 {
+        w += 1;
+    }
+    if h % 2 != 0 {
+        h += 1;
+    }
+    (w.min(max_w), h.min(max_h))
+}
 
-    if let Some(out) = output {
-        if out.status.success() {
-            let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let parts: Vec<&str> = val.split('x').collect();
-            if parts.len() == 2 {
-                if let (Ok(w), Ok(h)) = (parts[0].parse::<u32>(), parts[1].trim().parse::<u32>()) {
-                    return (w, h);
-                }
-            }
+fn probe_camera_output_dimensions(device_path: &str) -> Option<(u32, u32)> {
+    let out = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "v4l2",
+            "-i",
+            device_path,
+            "-vf",
+            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,format=rgba",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    let bytes = out.stdout.len();
+    if bytes % 4 != 0 {
+        return None;
+    }
+    let pixels = (bytes / 4) as u32;
+    let (src_w, src_h) = probe_v4l2_resolution(device_path).unwrap_or((1280, 720));
+    // Find w*h==pixels close to expected aspect.
+    let target_aspect = src_w as f64 / src_h.max(1) as f64;
+    let mut best: Option<(u32, u32)> = None;
+    let mut best_err = f64::MAX;
+    let max_w = pixels.min(1280);
+    for w in 2..=max_w {
+        if pixels % w != 0 {
+            continue;
+        }
+        let h = pixels / w;
+        if h == 0 || h > 1280 {
+            continue;
+        }
+        let aspect = w as f64 / h as f64;
+        let err = (aspect - target_aspect).abs();
+        if err < best_err {
+            best_err = err;
+            best = Some((w, h));
         }
     }
-
-    // Common fallback resolutions
-    [(640, 480), (1280, 720), (1920, 1080)]
-        .into_iter()
-        .next()
-        .unwrap_or((640, 480))
+    best
 }
 
 /// Starts ffmpeg capture from a V4L2 camera device.
-/// Spawns an internal reader loop that writes frames to the returned channel.
+/// Lets V4L2 negotiate native input format and converts to RGBA in filtergraph.
 pub async fn start_camera_capture(
     device: CameraDevice,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(mpsc::Receiver<CapturedFrame>, u32, u32), CameraCaptureError> {
     let (frame_tx, frame_rx) = mpsc::channel::<CapturedFrame>(4);
-    let (src_w, src_h) = find_camera_resolution(&device.path);
 
-    if src_w == 0 || src_h == 0 {
-        return Err(CameraCaptureError::Failed(
-            "Could not determine camera resolution".to_string(),
-        ));
-    }
-
-    // Validate ffmpeg binary exists before spawning
-    let ffmpeg_status = tokio::task::block_in_place(|| {
-        std::process::Command::new("which")
-            .arg("ffmpeg")
-            .output()
-            .map(|o| o.status.success())
-    }).unwrap_or(false);
-
-    if !ffmpeg_status {
+    let ffmpeg_ok = Command::new("which")
+        .arg("ffmpeg")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ffmpeg_ok {
         return Err(CameraCaptureError::Failed(
             "ffmpeg not found on PATH — camera capture requires ffmpeg with v4l2 support".to_string(),
         ));
     }
 
-    // Spawn the async frame reader loop (owns ffmpeg + stdout, writes frames to channel)
-    let device_clone = device.clone();
-    let src_w = src_w;
-    let src_h = src_h;
-    let shutdown_clone = shutdown.clone();
+    let (src_w, src_h) = probe_v4l2_resolution(&device.path).unwrap_or((1280, 720));
+    let (out_w, out_h) = probe_camera_output_dimensions(&device.path)
+        .unwrap_or_else(|| camera_output_dimensions(src_w, src_h));
+    if out_w == 0 || out_h == 0 {
+        return Err(CameraCaptureError::Failed(
+            "Could not determine camera output dimensions".to_string(),
+        ));
+    }
 
-    tokio::spawn(async move {
-        read_camera_frames_loop(
-            frame_tx, shutdown_clone, device_clone, src_w, src_h
-        ).await;
-    });
-
-    Ok((frame_rx, src_w, src_h))
-}
-
-/// Async task that launches ffmpeg and reads raw frames from stdout.
-async fn read_camera_frames_loop(
-    frame_tx: mpsc::Sender<CapturedFrame>,
-    shutdown: Arc<AtomicBool>,
-    device: CameraDevice,
-    src_w: u32,
-    src_h: u32,
-) {
-    use tokio::io::AsyncReadExt;
-
-    let dst_w = MAX_CAPTURE_WIDTH;
-    let dst_h = ((MAX_CAPTURE_HEIGHT as f64 * src_h as f64 / src_w as f64).round() as i32).max(2) as u32;
-    log_info!(
-        "Camera capture: ffmpeg device={} ({}) {}x{} → {}x{}",
-        device.path, device.name, src_w, src_h, dst_w, dst_h
-    );
-
-    // Launch ffmpeg pipeline: v4l2 input → rawvideo YUV420P output on stdout pipe
-    let mut child = match tokio::process::Command::new("ffmpeg")
+    let mut child = tokio::process::Command::new("ffmpeg")
         .args([
-            "-hide_banner", "-loglevel", "error",
-            "-f", "v4l2", "-input_format", "mJPEG",
-            "-video_size", &format!("{}x{}", src_w, src_h),
-            "-framerate", "30",
-            "-i", &device.path,
-            "-c:v", "rawvideo",
-            "-pix_fmt", "yuv420p",
-            "-vf", &format!(
-                "scale={}:{}:flags=lanczos",
-                dst_w, dst_h
-            ),
-            "-f", "rawvideo", "-",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "v4l2",
+            "-i",
+            &device.path,
+            "-vf",
+            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,format=rgba",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            log_error!("Camera ffmpeg spawn failed: {}", e);
-            return;
-        }
-    };
+        .map_err(|e| CameraCaptureError::Failed(format!("ffmpeg spawn failed: {}", e)))?;
 
-    let mut stdout = match child.stdout.take() {
-        Some(s) => s,
-        None => {
-            log_error!("Camera ffmpeg has no stdout pipe");
-            return;
-        }
-    };
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CameraCaptureError::Failed("ffmpeg missing stdout pipe".to_string()))?;
 
-    // YUV420P frame size: Y plane (wh) + U plane (w/2 * h/2) + V plane (w/2 * h/2)
-    let yuv_frame_size = (src_w as usize) * (src_h as usize) * 3;
-    let mut raw_buf = vec![0u8; yuv_frame_size];
+    let frame_bytes = (out_w as usize) * (out_h as usize) * 4;
+    let mut first_buf = vec![0u8; frame_bytes];
 
-    loop {
-        if shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-
-        match tokio::time::timeout(
-            Duration::from_millis(200),
-            stdout.read_exact(&mut raw_buf),
-        )
+    tokio::time::timeout(Duration::from_millis(2000), stdout.read_exact(&mut first_buf))
         .await
-        {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                log_debug!("Camera capture pipe ended: {}", e);
+        .map_err(|_| CameraCaptureError::Failed("camera timed out waiting for first frame".to_string()))?
+        .map_err(|e| CameraCaptureError::Failed(format!("camera exited before first frame: {}", e)))?;
+
+    let _ = frame_tx.try_send(CapturedFrame {
+        width: out_w,
+        height: out_h,
+        rgba: first_buf.clone(),
+    });
+
+    log_info!(
+        "Camera capture: streaming RGBA {}x{} from {} ({})",
+        out_w,
+        out_h,
+        device.path,
+        device.name
+    );
+
+    let device_path = device.path.clone();
+    tokio::spawn(async move {
+        let mut child = child;
+        let mut buf = vec![0u8; frame_bytes];
+        loop {
+            if shutdown.load(Ordering::SeqCst) {
+                let _ = child.kill().await;
                 break;
             }
-            Err(_) => {
-                // Timeout — camera device may be busy/unavailable, retry
-                log_warn!("Camera frame timeout for {}", device.path);
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                continue;
-            }
-        };
-
-        // Convert YUV420P to RGBA
-        if let Some(rgba) = convert_camera_frame_to_rgba(&raw_buf, src_w as usize, src_h as usize) {
-            let (dw, dh, scaled) = downscale_rgba_even(
-                &rgba, src_w, src_h, MAX_CAPTURE_WIDTH, MAX_CAPTURE_HEIGHT
-            );
-            if dw > 0 && dh > 0 {
-                let _ = frame_tx.send(CapturedFrame {
-                    width: dw,
-                    height: dh,
-                    rgba: scaled,
-                }).await;
+            match stdout.read_exact(&mut buf).await {
+                Ok(_) => {
+                    let _ = frame_tx.try_send(CapturedFrame {
+                        width: out_w,
+                        height: out_h,
+                        rgba: buf.clone(),
+                    });
+                }
+                Err(e) => {
+                    log_debug!("Camera capture pipe ended for {}: {}", device_path, e);
+                    let _ = child.kill().await;
+                    break;
+                }
             }
         }
-    }
-}
+    });
 
-/// Converts a YUV420P bytes slice to packed RGBA.
-fn convert_camera_frame_to_rgba(
-    yuv420_bytes: &[u8],
-    width: usize,
-    height: usize,
-) -> Option<Vec<u8>> {
-    if yuv420_bytes.len() < width * height * 3 {
-        return None;
-    }
-
-    let mut rgba = vec![0u8; width * height * 4];
-    
-    for y in 0..height {
-        for x in 0..width {
-            let idx = y * width + x;
-            let y_val = yuv420_bytes[idx] as i32;
-            
-            // U/V plane starts at wh, each subsampled plane is (w/2)*(h/2)
-            let u_row = y / 2;
-            let v_row = y / 2;
-            let u_col = x / 2;
-            let v_col = x / 2;
-            let u_idx = width * height + u_row * (width / 2) + u_col;
-            let v_idx = width * height + (width / 2) * (height / 4) + v_row * (width / 2) + v_col;
-            
-            let u_val = yuv420_bytes.get(u_idx).copied().unwrap_or(128) as i32 - 128;
-            let v_val = yuv420_bytes.get(v_idx).copied().unwrap_or(128) as i32 - 128;
-
-            // BT.601 YUV→RGB conversion
-            let r = (298 * (y_val - 16) + 409 * v_val + 128) >> 8;
-            let g = (298 * (y_val - 16) - 100 * u_val - 208 * v_val + 128) >> 8;
-            let b = (298 * (y_val - 16) + 516 * u_val + 128) >> 8;
-
-            rgba[idx * 4] = r.min(255).max(0) as u8;
-            rgba[idx * 4 + 1] = g.min(255).max(0) as u8;
-            rgba[idx * 4 + 2] = b.min(255).max(0) as u8;
-            rgba[idx * 4 + 3] = 255; // alpha
-        }
-    }
-
-    Some(rgba)
+    Ok((frame_rx, out_w, out_h))
 }
 fn grab_ffmpeg_x11_frame(display: &str) -> Result<CapturedFrame, String> {
     let output = Command::new("ffmpeg")
