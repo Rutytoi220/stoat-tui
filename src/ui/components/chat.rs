@@ -95,7 +95,8 @@ enum ChatRenderItem {
     ImageAttachment {
         key: String,
         badge: String,
-        height: u16,
+        render_cols: u16,
+        render_rows: u16,
     },
 }
 
@@ -329,11 +330,30 @@ impl<'a> Widget for ChatFeed<'a> {
                         }
 
                         if is_cached {
-                            // Image height constrained to 10 rows
+                            let (font_w, font_h) = self
+                                .state
+                                .image_cache
+                                .as_ref()
+                                .map(|c| c.font_size())
+                                .unwrap_or((8, 16));
+                            let (dw, dh) = self
+                                .state
+                                .image_cache
+                                .as_ref()
+                                .and_then(|c| c.dimensions(&key))
+                                .unwrap_or((560, 320));
+                            let msg_left = if is_compact { area.left() } else { area.left() + 4 };
+                            let right_limit = area.right().saturating_sub(2);
+                            let inner_width = right_limit.saturating_sub(msg_left);
+                            let max_cols = inner_width.saturating_sub(2).min(56).max(1);
+                            let max_rows = 14u16;
+                            let (render_cols, render_rows) =
+                                crate::ui::images::fit_image_to_cells(dw, dh, max_cols, max_rows, font_w, font_h);
                             rendered_items.push(ChatRenderItem::ImageAttachment {
                                 key: key.clone(),
                                 badge: badge.clone(),
-                                height: 10,
+                                render_cols,
+                                render_rows,
                             });
                         } else {
                             rendered_items.push(ChatRenderItem::Line(Line::from(vec![
@@ -408,7 +428,7 @@ impl<'a> Widget for ChatFeed<'a> {
             let h = match item {
                 ChatRenderItem::Line(_) => 1,
                 ChatRenderItem::AuthorHeader { .. } => 1,
-                ChatRenderItem::ImageAttachment { height, .. } => *height as usize + 1, // image + badge line
+                ChatRenderItem::ImageAttachment { render_rows, .. } => *render_rows as usize + 1, // image + badge line
             };
             positioned_items.push(PositionedItem {
                 y_offset: total_lines,
@@ -479,7 +499,7 @@ impl<'a> Widget for ChatFeed<'a> {
                         }
                     }
                 }
-                ChatRenderItem::ImageAttachment { key, badge, height } => {
+                ChatRenderItem::ImageAttachment { key, badge, render_cols: _, render_rows } => {
                     let badge_line = Line::from(vec![Span::styled(
                         badge.clone(),
                         Style::default()
@@ -488,64 +508,58 @@ impl<'a> Widget for ChatFeed<'a> {
                     )]);
 
                     let item_screen_y = area.top() as i32 + item_top as i32 - view_start as i32;
-                    let img_h = *height as i32;
+                    let rr_i32 = *render_rows as i32;
                     let fully_visible = item_screen_y >= area.top() as i32
-                        && item_screen_y + img_h + 1 <= area.bottom() as i32;
+                        && item_screen_y + rr_i32 + 1 <= area.bottom() as i32;
 
                     if fully_visible {
                         let img_screen_y = item_screen_y as u16;
                         let msg_left = if is_compact { area.left() } else { area.left() + 4 };
                         let right_limit = area.right().saturating_sub(2); // keep clear of border/scrollbar
-                        let max_img_w = right_limit.saturating_sub(msg_left).min(60);
-                        let img_h_u16 = *height;
-                        if max_img_w >= 2 && img_h_u16 >= 1 {
-                            let container_rect = Rect {
+                        let inner_width = right_limit.saturating_sub(msg_left);
+                        let max_cols = inner_width.saturating_sub(2).min(56);
+                        let max_rows: u16 = 14;
+
+                        let (font_w, font_h) = self
+                            .state
+                            .image_cache
+                            .as_ref()
+                            .map(|c| c.font_size())
+                            .unwrap_or((8, 16));
+                        let (dw, dh) = self
+                            .state
+                            .image_cache
+                            .as_ref()
+                            .and_then(|c| c.dimensions(key))
+                            .unwrap_or((max_cols.max(1) as u32 * font_w.max(1) as u32, max_rows as u32 * font_h.max(1) as u32));
+
+                        let (rc, rr) = crate::ui::images::fit_image_to_cells(dw, dh, max_cols.max(1), max_rows, font_w, font_h);
+                        let render_cols = rc.min(inner_width.max(1));
+                        let render_rows_u16 = rr.min(max_rows).max(1);
+
+                        if render_cols >= 1 && render_rows_u16 >= 1 && msg_left < right_limit {
+                            let img_rect = Rect {
                                 x: msg_left,
                                 y: img_screen_y,
-                                width: max_img_w,
-                                height: img_h_u16,
+                                width: render_cols.min(right_limit.saturating_sub(msg_left)),
+                                height: render_rows_u16,
                             };
-                            // Opaque container fill prevents Kitty bleed-through.
+
                             Block::default()
                                 .style(Style::default().bg(theme.bg_surface))
-                                .render(container_rect, buf);
+                                .render(img_rect, buf);
 
-                            let (dw, dh) = self
-                                .state
-                                .image_cache
-                                .as_ref()
-                                .and_then(|c| c.dimensions(key))
-                                .unwrap_or((max_img_w as u32, img_h_u16 as u32));
-                            let c_w = container_rect.width.max(1) as u32;
-                            let c_h = container_rect.height.max(1) as u32;
-                            let scale = (c_w as f64 / dw.max(1) as f64)
-                                .min(c_h as f64 / dh.max(1) as f64)
-                                .min(1.0);
-                            let fit_w = ((dw.max(1) as f64 * scale).round() as u16)
-                                .max(1)
-                                .min(container_rect.width);
-                            let fit_h = ((dh.max(1) as f64 * scale).round() as u16)
-                                .max(1)
-                                .min(container_rect.height);
-                            let fitted_rect = Rect {
-                                x: container_rect.left(), // left-aligned in chat
-                                y: container_rect.top()
-                                    + container_rect.height.saturating_sub(fit_h) / 2,
-                                width: fit_w,
-                                height: fit_h,
-                            };
-
-                            if fitted_rect.width >= 2
-                                && fitted_rect.height >= 1
-                                && fitted_rect.right() <= right_limit
+                            if img_rect.width >= 1
+                                && img_rect.height >= 1
+                                && img_rect.right() <= right_limit
                             {
                                 self.state
                                     .deferred_image_renders
-                                    .push((fitted_rect, key.clone()));
+                                    .push((img_rect, key.clone()));
                             }
                         }
 
-                        let badge_screen_y = img_screen_y + img_h_u16;
+                        let badge_screen_y = img_screen_y + render_rows_u16;
                         if badge_screen_y < area.bottom() && max_line_w > 0 {
                             buf.set_line(line_x, badge_screen_y, &badge_line, max_line_w);
                         }
