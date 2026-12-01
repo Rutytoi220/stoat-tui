@@ -4440,3 +4440,21 @@ async fn test_camera_off_and_leave_cleanup_no_panic() {
     drop(call);
     assert!(shutdown.load(Ordering::SeqCst));
 }
+
+#[test]
+fn test_fit_image_to_cells_1920x1080_font_aspect() {
+    use stoat_tui::ui::images::fit_image_to_cells;
+
+    // 1920x1080 image, 8x16 font cells. With max_rows 12 this should be wide (~42x12),
+    // never a narrow portrait like 21x12.
+    let (cols, rows) = fit_image_to_cells(1920, 1080, 56, 12, 8, 16);
+    assert!(cols > rows, "expected wide box, got {}x{}", cols, rows);
+    assert!(cols >= 40, "expected ~42 cols, got {}x{}", cols, rows);
+    assert!(rows <= 12, "rows should fit max_rows, got {}x{}", cols, rows);
+    assert_ne!((cols, rows), (21, 12), "should not be narrow portrait box");
+
+    // Also verify with max_rows 14 (chat default) stays wide.
+    let (cols14, rows14) = fit_image_to_cells(1920, 1080, 56, 14, 8, 16);
+    assert!(cols14 > rows14, "expected wide box with max_rows 14, got {}x{}", cols14, rows14);
+    assert!(cols14 >= 40, "expected wide cols with max_rows 14, got {}x{}", cols14, rows14);
+}

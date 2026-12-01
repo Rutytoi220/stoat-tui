@@ -494,15 +494,20 @@ impl<'a> Widget for CallStage<'a> {
                     .as_ref()
                     .map(|s| (s.image.width().max(1), s.image.height().max(1)))
                     .unwrap_or((16, 9));
-                let c_w = container_rect.width.max(1) as u32;
-                let c_h = container_rect.height.max(1) as u32;
-                let scale = (c_w as f64 / img_w as f64)
-                    .min(c_h as f64 / img_h as f64)
-                    .min(1.0);
-                let mut fit_w = ((img_w as f64 * scale).round() as u16).max(1).min(container_rect.width);
-                let mut fit_h = ((img_h as f64 * scale).round() as u16).max(1).min(container_rect.height);
-                if fit_w == 0 { fit_w = 1; }
-                if fit_h == 0 { fit_h = 1; }
+                let (font_w, font_h) = self
+                    .state
+                    .image_cache
+                    .as_ref()
+                    .map(|c| c.font_size())
+                    .unwrap_or((8, 16));
+                let (fit_w, fit_h) = crate::ui::images::fit_image_to_cells(
+                    img_w,
+                    img_h,
+                    container_rect.width.max(1),
+                    container_rect.height.max(1),
+                    font_w,
+                    font_h,
+                );
                 let fit_x = container_rect.left() + container_rect.width.saturating_sub(fit_w) / 2;
                 let fit_y = container_rect.top() + container_rect.height.saturating_sub(fit_h) / 2;
                 let video_rect = Rect { x: fit_x, y: fit_y, width: fit_w, height: fit_h };

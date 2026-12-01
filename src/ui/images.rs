@@ -18,6 +18,40 @@ pub struct ImageCache {
     picker: Arc<Picker>,
 }
 
+/// Compute terminal cell dimensions for an image, accounting for font cell aspect ratio.
+/// Returns `(render_cols, render_rows)`.
+pub fn fit_image_to_cells(
+    img_w: u32,
+    img_h: u32,
+    max_cols: u16,
+    max_rows: u16,
+    font_w: u16,
+    font_h: u16,
+) -> (u16, u16) {
+    let font_w = font_w.max(1) as f32;
+    let font_h = font_h.max(1) as f32;
+    let max_cols = max_cols.max(1);
+    let max_rows = max_rows.max(1);
+
+    let max_px_w = max_cols as f32 * font_w;
+    let max_px_h = max_rows as f32 * font_h;
+
+    let img_w = img_w.max(1) as f32;
+    let img_h = img_h.max(1) as f32;
+
+    let scale = (max_px_w / img_w).min(max_px_h / img_h).min(1.0);
+    let scaled_px_w = img_w * scale;
+    let scaled_px_h = img_h * scale;
+
+    let render_cols = (scaled_px_w / font_w).ceil().max(1.0) as u16;
+    let render_rows = (scaled_px_h / font_h).ceil().max(1.0) as u16;
+
+    (
+        render_cols.min(max_cols),
+        render_rows.min(max_rows),
+    )
+}
+
 impl ImageCache {
     pub fn new(picker: Arc<Picker>) -> Self {
         Self {
@@ -31,6 +65,11 @@ impl ImageCache {
 
     pub fn set_picker(&mut self, picker: Arc<Picker>) {
         self.picker = picker;
+    }
+
+    pub fn font_size(&self) -> (u16, u16) {
+        let fs = self.picker.font_size();
+        (fs.width.max(1), fs.height.max(1))
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut StatefulProtocol> {
