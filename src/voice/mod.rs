@@ -112,6 +112,7 @@ pub struct ActiveCallState {
     pub deafened: Arc<AtomicBool>,
     pub screensharing: Arc<AtomicBool>,
     pub pending_screen_target: Arc<StdMutex<Option<screen::ScreenShareTargetKind>>>,
+    pub pending_camera_device: Arc<StdMutex<Option<String>>>,
     pub show_local_preview: bool,
     pub local_speaking: bool,
     pub latest_video_frame: Arc<Mutex<Option<VideoFrameSnapshot>>>,
@@ -133,6 +134,7 @@ impl ActiveCallState {
             deafened: Arc::new(AtomicBool::new(false)),
             screensharing: Arc::new(AtomicBool::new(false)),
             pending_screen_target: Arc::new(StdMutex::new(None)),
+            pending_camera_device: Arc::new(StdMutex::new(None)),
             show_local_preview: false,
             local_speaking: false,
             latest_video_frame: Arc::new(Mutex::new(None)),
@@ -344,6 +346,7 @@ impl VoiceEngine {
         screensharing: Arc<AtomicBool>,
         camera_active: Arc<AtomicBool>,
         pending_screen_target: Arc<StdMutex<Option<screen::ScreenShareTargetKind>>>,
+        pending_camera_device: Arc<StdMutex<Option<String>>>,
         frame_slot: Arc<Mutex<Option<VideoFrameSnapshot>>>,
         shutdown: Arc<AtomicBool>,
         event_tx: mpsc::Sender<AppEvent>,
@@ -585,6 +588,7 @@ impl VoiceEngine {
                                 room.clone(),
                                 cam_stop.clone(),
                                 camera_active.clone(),
+                                pending_camera_device.clone(),
                                 frame_slot.clone(),
                                 active_remote_video_tracks.clone(),
                                 event_tx.clone(),
@@ -1057,21 +1061,36 @@ fn spawn_local_camera_capture(
     room: Arc<Room>,
     cam_stop: Arc<AtomicBool>,
     camera_active_flag: Arc<AtomicBool>,
+    pending_camera_device: Arc<StdMutex<Option<String>>>,
     frame_slot: Arc<Mutex<Option<VideoFrameSnapshot>>>,
     active_remote_video_tracks: Arc<StdMutex<HashSet<String>>>,
     event_tx: mpsc::Sender<AppEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        // Validate camera device exists before starting capture
-        let cam_devices = screen::discover_camera_devices();
-        if cam_devices.is_empty() {
-            log_error!("No V4L2 camera devices found — cannot start local camera");
-            return;
-        }
+        let selected_path = pending_camera_device
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
 
-        let selected_device = match cam_devices.first() {
-            Some(d) => d.clone(),
-            None => return,
+        let cam_devices = screen::discover_camera_devices();
+        let selected_device = if let Some(ref path) = selected_path {
+            cam_devices
+                .iter()
+                .find(|d| d.path == *path)
+                .cloned()
+                .unwrap_or(screen::CameraDevice {
+                    path: path.clone(),
+                    name: path.clone(),
+                })
+        } else {
+            match cam_devices.first() {
+                Some(d) => d.clone(),
+                None => {
+                    log_error!("No V4L2 camera devices found — cannot start local camera");
+                    camera_active_flag.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
         };
 
         // Start capture pipeline (spawns ffmpeg + frame reader task)
@@ -1173,21 +1192,25 @@ fn spawn_local_camera_capture(
                 current_fps = 1;
             }
 
-            // Throttled preview push to UI frame slot (only during active group call)
-            let has_remote_video = active_remote_video_tracks
-                .lock()
-                .map(|s| !s.is_empty())
-                .unwrap_or(false);
-            if has_remote_video && last_preview_push.elapsed() >= Duration::from_millis(40) {
-                if let Some(rgba_img) = RgbaImage::from_raw(captured.width, captured.height, captured.rgba.clone()) {
-                    last_preview_push = Instant::now();
-                    *frame_slot.lock().await = Some(VideoFrameSnapshot {
-                        image: DynamicImage::ImageRgba8(rgba_img),
-                        owner_id: "You".to_string(),
-                        fps: current_fps,
-                        is_remote: false,
-                    });
-                    let _ = event_tx.try_send(AppEvent::VideoFrameReady);
+            // Throttled preview push to UI frame slot (>=33ms) for local webcam preview.
+            if last_preview_push.elapsed() >= Duration::from_millis(33) {
+                let has_remote_video = active_remote_video_tracks
+                    .lock()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                if !has_remote_video {
+                    if let Some(rgba_img) =
+                        RgbaImage::from_raw(captured.width, captured.height, captured.rgba.clone())
+                    {
+                        last_preview_push = Instant::now();
+                        *frame_slot.lock().await = Some(VideoFrameSnapshot {
+                            image: DynamicImage::ImageRgba8(rgba_img),
+                            owner_id: "You".to_string(),
+                            fps: current_fps,
+                            is_remote: false,
+                        });
+                        let _ = event_tx.try_send(AppEvent::VideoFrameReady);
+                    }
                 }
             }
         }

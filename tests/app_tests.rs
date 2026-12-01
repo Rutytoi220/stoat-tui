@@ -3811,27 +3811,48 @@ async fn test_call_keybind_v_and_s() {
 
     let call = ActiveCallState::new("ch_kb".to_string());
     // clone Arcs so we can read them after handle_event returns
-    let camera_before = call.camera_active.load(Ordering::SeqCst);
+    let _camera_before = call.camera_active.load(Ordering::SeqCst);
     let screen_before = call.screensharing.load(Ordering::SeqCst);
     app.state.active_call = Some(call);
 
-    // ---- Test 'v': toggles camera, does NOT open screen picker modal ----
+    // ---- Test 'v': opens Camera picker (never ScreenShare), does not toggle screen share ----
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE)))
         .await;
 
     let call_ref = app.state.active_call.as_ref().expect("active_call should still exist");
     assert!(
-        call_ref.camera_active.load(Ordering::SeqCst) != camera_before,
-        "toggle_camera must have flipped camera_active"
+        !call_ref.is_screensharing(),
+        "'v' must never toggle screen sharing"
     );
-    assert!(
-        !app.state.show_screen_picker_modal,
-        "'v' MUST NOT open screen_picker_modal; it exclusively toggles the camera"
-    );
+    let devices = stoat_tui::voice::screen::discover_camera_devices();
+    if devices.is_empty() {
+        assert!(
+            !app.state.show_screen_picker_modal,
+            "No V4L2 devices: v should not open picker"
+        );
+    } else {
+        assert!(app.state.show_screen_picker_modal, "'v' should open picker");
+        assert_eq!(
+            app.state.screen_picker_mode,
+            stoat_tui::state::ScreenPickerMode::Camera,
+            "'v' must open Camera picker"
+        );
+        assert_ne!(
+            app.state.screen_picker_mode,
+            stoat_tui::state::ScreenPickerMode::ScreenShare,
+            "'v' must never open ScreenShare picker"
+        );
+    }
     assert!(
         app.state.status_message.is_some(),
-        "'v' should set a status message (e.g. 'Camera started' / 'Camera stopped')"
+        "'v' should set a status message"
     );
+
+    // Close camera picker if opened, so 's' shortcut is reachable.
+    if app.state.show_screen_picker_modal {
+        app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))).await;
+    }
+    assert!(!app.state.show_screen_picker_modal);
 
     // ---- Test 's': toggles screenshare, does NOT open screen picker modal ----
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)))
@@ -4131,4 +4152,255 @@ async fn test_delete_or_leave_group_endpoint_and_two_step_confirm() {
     assert!(!app.state.channels.contains_key("grp_del_2"));
     assert!(!app.state.dms.iter().any(|d| d.id == "grp_del_2"));
     assert_ne!(app.state.active_channel_id.as_deref(), Some("grp_del_2"));
+}
+
+#[tokio::test]
+async fn test_v_key_opens_camera_picker_and_stops_active_camera() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use stoat_tui::state::ScreenPickerMode;
+    use stoat_tui::voice::ActiveCallState;
+
+    let (cfg, _guard) = isolated_config(Some("tok"));
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+
+    app.state.show_login_modal = false;
+    app.state.focus = stoat_tui::state::Focus::Chat;
+    app.state.active_call = Some(ActiveCallState::new("ch_test".to_string()));
+    if let Some(ref mut call) = app.state.active_call {
+        call.camera_active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        call.screensharing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    app.handle_event(stoat_tui::event::AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('v'),
+        KeyModifiers::NONE,
+    )))
+    .await;
+
+    let devices = stoat_tui::voice::screen::discover_camera_devices();
+    if devices.is_empty() {
+        assert!(
+            !app.state.show_screen_picker_modal,
+            "No devices: modal should not open"
+        );
+        let status = app
+            .state
+            .status_message
+            .as_ref()
+            .map(|(s, _)| s.as_str())
+            .unwrap_or("");
+        assert!(
+            status.contains("No V4L2 capture devices found"),
+            "Expected no-device status, got: {}",
+            status
+        );
+    } else {
+        assert!(
+            app.state.show_screen_picker_modal,
+            "v should open picker when camera inactive"
+        );
+        assert_eq!(app.state.screen_picker_mode, ScreenPickerMode::Camera);
+        assert_ne!(
+            app.state.screen_picker_mode,
+            ScreenPickerMode::ScreenShare,
+            "v must never open ScreenShare picker"
+        );
+        assert!(!app.state.camera_picker_targets.is_empty());
+    }
+
+    // While camera is active, pressing v stops it immediately.
+    app.state.show_screen_picker_modal = false;
+    app.state.camera_picker_targets.clear();
+    if let Some(ref mut call) = app.state.active_call {
+        call.camera_active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        call.show_local_preview = true;
+    }
+
+    app.handle_event(stoat_tui::event::AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('v'),
+        KeyModifiers::NONE,
+    )))
+    .await;
+
+    let call = app.state.active_call.as_ref().expect("call should remain");
+    assert!(
+        !call.is_camera_active(),
+        "v while camera active should stop camera"
+    );
+    assert!(
+        !call.show_local_preview,
+        "stopping camera should hide local preview"
+    );
+}
+
+#[test]
+fn test_discover_camera_devices_parses_video0_cleanly() {
+    let devices = stoat_tui::voice::screen::discover_camera_devices();
+    for dev in &devices {
+        assert!(dev.path.starts_with("/dev/video"), "bad path: {}", dev.path);
+        assert!(!dev.name.trim().is_empty(), "empty name for {}", dev.path);
+    }
+    if let Some(dev0) = devices.iter().find(|d| d.path == "/dev/video0") {
+        assert_eq!(dev0.path, "/dev/video0");
+        assert!(
+            !dev0.name.trim().is_empty(),
+            "/dev/video0 name should be readable"
+        );
+        let label = stoat_tui::voice::screen::camera_device_label(dev0);
+        assert!(label.contains("/dev/video0"));
+        assert!(label.to_lowercase().contains("camera"));
+    }
+}
+
+#[tokio::test]
+async fn test_camera_banner_and_local_participant_dedup() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::widgets::Widget;
+    use stoat_tui::api::models::User;
+    use stoat_tui::state::Focus;
+    use stoat_tui::ui::components::call::CallStage;
+    use stoat_tui::voice::{ActiveCallState, CallStatus, VideoFrameSnapshot, VoiceParticipant};
+
+    let (cfg, _guard) = isolated_config(Some("tok"));
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+    app.state.show_login_modal = false;
+    app.state.focus = Focus::Chat;
+    app.state.current_user = Some(User {
+        id: "u1".to_string(),
+        username: "rutytoi".to_string(),
+        display_name: Some("Rutytoi".to_string()),
+        ..Default::default()
+    });
+
+    let mut call = ActiveCallState::new("ch1".to_string());
+    call.status = CallStatus::Connected;
+    call.connected_at = Some(std::time::Instant::now());
+    call.local_user_id = "u1".to_string();
+    call.camera_active.store(true, std::sync::atomic::Ordering::SeqCst);
+    call.screensharing.store(false, std::sync::atomic::Ordering::SeqCst);
+    call.show_local_preview = true;
+    call.participants.push(VoiceParticipant {
+        user_id: "u1".to_string(),
+        account_id: String::new(),
+        is_local: true,
+        is_speaking: false,
+        is_muted: false,
+        is_deafened: false,
+        is_screensharing: false,
+    });
+    // Duplicate remote entry for same user should be deduped.
+    call.participants.push(VoiceParticipant {
+        user_id: "u1".to_string(),
+        account_id: String::new(),
+        is_local: false,
+        is_speaking: false,
+        is_muted: false,
+        is_deafened: false,
+        is_screensharing: false,
+    });
+    let img = image::DynamicImage::ImageRgba8(image::RgbaImage::new(64, 36));
+    if let Ok(mut slot) = call.latest_video_frame.try_lock() {
+        *slot = Some(VideoFrameSnapshot {
+            image: img,
+            owner_id: "u1".to_string(),
+            fps: 24,
+            is_remote: false,
+        });
+    }
+    app.state.active_call = Some(call);
+
+    let area = Rect::new(0, 0, 100, 16);
+    let mut buf = Buffer::empty(area);
+    CallStage::new(&mut app.state).render(area, &mut buf);
+    let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+    assert!(text.contains("CAMERA") && text.contains("📷"), "camera banner missing: {}", text);
+    // Local participant should be deduplicated: one card/name, no duplicate chip.
+    let name_count = text.matches("Rutytoi").count();
+    // Banner includes "Rutytoi" once; card should include it once. Duplicates would add more.
+    assert!(name_count >= 1, "local participant name missing: {}", text);
+    assert!(name_count <= 2, "local participant rendered more than once (dedup failed), got {} in {}", name_count, text);
+    assert!(!text.contains("[rutytoi]"), "duplicate local chip found: {}", text);
+}
+
+#[tokio::test]
+async fn test_chat_attachment_rect_clamped_and_no_stray_bracket_on_clip() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::widgets::Widget;
+    use stoat_tui::api::models::{Attachment, Message};
+    use stoat_tui::state::Focus;
+    use stoat_tui::ui::components::chat::ChatFeed;
+
+    let (cfg, _guard) = isolated_config(Some("tok"));
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+    app.state.show_login_modal = false;
+    app.state.focus = Focus::Chat;
+    let channel_id = "ch1".to_string();
+    app.state.active_channel_id = Some(channel_id.clone());
+
+    // Preload cached image so attachment renders as ImageAttachment.
+    if let Some(cache) = app.state.image_cache.as_mut() {
+        cache.insert(
+            "attachment_att1".to_string(),
+            image::DynamicImage::ImageRgba8(image::RgbaImage::new(80, 40)),
+        );
+    }
+
+    let mut msgs = Vec::new();
+    for i in 0..30 {
+        msgs.push(Message {
+            id: format!("m{}", i),
+            channel: channel_id.clone(),
+            author: "u1".to_string(),
+            content: Some(format!("line {}", i)),
+            ..Default::default()
+        });
+    }
+    msgs.push(Message {
+        id: "m_img".to_string(),
+        channel: channel_id.clone(),
+        author: "u1".to_string(),
+        content: None,
+        attachments: Some(vec![Attachment {
+            id: "att1".to_string(),
+            filename: Some("pic.png".to_string()),
+            content_type: Some("image/png".to_string()),
+            size: Some(123),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    });
+    msgs.push(Message {
+        id: "m_after".to_string(),
+        channel: channel_id.clone(),
+        author: "system".to_string(),
+        content: Some("Call started in channel".to_string()),
+        ..Default::default()
+    });
+    app.state.messages.insert(channel_id.clone(), msgs);
+    app.state.chat_scroll_offset = 0; // bottom; attachment likely clipped above
+
+    let area = Rect::new(0, 0, 50, 12);
+    let mut buf = Buffer::empty(area);
+    ChatFeed::new(&mut app.state).render(area, &mut buf);
+
+    let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+    assert!(!text.lines().any(|l| l.trim() == "]"), "stray ] line found: {}", text);
+
+    for (rect, key) in &app.state.deferred_image_renders {
+        if key.starts_with("attachment_") {
+            assert!(rect.right() <= area.right().saturating_sub(1), "attachment rect exceeds chat inner/right bound: {:?} in {:?}", rect, area);
+            assert!(rect.left() >= area.left(), "attachment rect left out of bounds: {:?}", rect);
+        }
+    }
 }

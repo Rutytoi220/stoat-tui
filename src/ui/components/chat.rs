@@ -480,43 +480,75 @@ impl<'a> Widget for ChatFeed<'a> {
                     }
                 }
                 ChatRenderItem::ImageAttachment { key, badge, height } => {
-                    let badge_line = Line::from(vec![
-                        Span::styled(badge.clone(), Style::default().fg(Color::Rgb(100, 200, 255)).add_modifier(Modifier::BOLD)),
-                    ]);
+                    let badge_line = Line::from(vec![Span::styled(
+                        badge.clone(),
+                        Style::default()
+                            .fg(Color::Rgb(100, 200, 255))
+                            .add_modifier(Modifier::BOLD),
+                    )]);
 
-                    let img_screen_y = area.top() + (item_top.saturating_sub(view_start)) as u16;
-                    let img_h = *height;
+                    let item_screen_y = area.top() as i32 + item_top as i32 - view_start as i32;
+                    let img_h = *height as i32;
+                    let fully_visible = item_screen_y >= area.top() as i32
+                        && item_screen_y + img_h + 1 <= area.bottom() as i32;
 
-                    if img_screen_y + img_h <= area.bottom() {
-                        let max_img_w = (area.width.saturating_sub(8)).min(60);
-                        if max_img_w >= 2 && img_h >= 1 {
-                            // Clamp width so the rect never overflows right edge of chat panel
-                        let clamped_w = max_img_w.min(area.right().saturating_sub(area.left()).saturating_sub(4));
-                        let img_x = area.left() + 4;
-                        let img_rect = Rect {
-                            x: img_x,
-                            y: img_screen_y,
-                            width: clamped_w as u16,
-                            height: img_h,
-                        };
+                    if fully_visible {
+                        let img_screen_y = item_screen_y as u16;
+                        let msg_left = if is_compact { area.left() } else { area.left() + 4 };
+                        let right_limit = area.right().saturating_sub(2); // keep clear of border/scrollbar
+                        let max_img_w = right_limit.saturating_sub(msg_left).min(60);
+                        let img_h_u16 = *height;
+                        if max_img_w >= 2 && img_h_u16 >= 1 {
+                            let container_rect = Rect {
+                                x: msg_left,
+                                y: img_screen_y,
+                                width: max_img_w,
+                                height: img_h_u16,
+                            };
+                            // Opaque container fill prevents Kitty bleed-through.
+                            Block::default()
+                                .style(Style::default().bg(theme.bg_surface))
+                                .render(container_rect, buf);
 
-                        // Only render if rect is valid and within chat panel bounds
-                        if img_rect.width >= 2 && img_rect.height >= 1
-                            && img_rect.left() < area.right() && img_rect.top() < area.bottom() {
-                            for iy in img_rect.top()..img_rect.bottom() {
-                                for ix in img_rect.left()..img_rect.right() {
-                                    crate::ui::put_cell(buf, area, ix, iy, ' ', Style::default().bg(Color::Rgb(30, 30, 35)));
-                                }
+                            let (dw, dh) = self
+                                .state
+                                .image_cache
+                                .as_ref()
+                                .and_then(|c| c.dimensions(key))
+                                .unwrap_or((max_img_w as u32, img_h_u16 as u32));
+                            let c_w = container_rect.width.max(1) as u32;
+                            let c_h = container_rect.height.max(1) as u32;
+                            let scale = (c_w as f64 / dw.max(1) as f64)
+                                .min(c_h as f64 / dh.max(1) as f64)
+                                .min(1.0);
+                            let fit_w = ((dw.max(1) as f64 * scale).round() as u16)
+                                .max(1)
+                                .min(container_rect.width);
+                            let fit_h = ((dh.max(1) as f64 * scale).round() as u16)
+                                .max(1)
+                                .min(container_rect.height);
+                            let fitted_rect = Rect {
+                                x: container_rect.left(), // left-aligned in chat
+                                y: container_rect.top()
+                                    + container_rect.height.saturating_sub(fit_h) / 2,
+                                width: fit_w,
+                                height: fit_h,
+                            };
+
+                            if fitted_rect.width >= 2
+                                && fitted_rect.height >= 1
+                                && fitted_rect.right() <= right_limit
+                            {
+                                self.state
+                                    .deferred_image_renders
+                                    .push((fitted_rect, key.clone()));
                             }
-
-                            self.state.deferred_image_renders.push((img_rect, key.clone()));
                         }
-                        }
-                    }
 
-                    let badge_screen_y = img_screen_y + img_h;
-                    if badge_screen_y < area.bottom() && max_line_w > 0 {
-                        buf.set_line(line_x, badge_screen_y, &badge_line, max_line_w);
+                        let badge_screen_y = img_screen_y + img_h_u16;
+                        if badge_screen_y < area.bottom() && max_line_w > 0 {
+                            buf.set_line(line_x, badge_screen_y, &badge_line, max_line_w);
+                        }
                     }
                 }
             }
