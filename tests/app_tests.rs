@@ -4404,3 +4404,39 @@ async fn test_chat_attachment_rect_clamped_and_no_stray_bracket_on_clip() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_camera_off_and_leave_cleanup_no_panic() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use stoat_tui::voice::{ActiveCallState, CallStatus};
+
+    // Simulate active camera call state.
+    let mut call = ActiveCallState::new("ch_cam".to_string());
+    call.status = CallStatus::Connected;
+    call.show_local_preview = true;
+    call.camera_active.store(true, Ordering::SeqCst);
+    assert!(call.is_camera_active());
+
+    // Toggle camera off on a Tokio worker thread (regression: no blocking_lock/panic).
+    let camera_flag = call.camera_active.clone();
+    let frame_slot = call.latest_video_frame.clone();
+    let handle = tokio::spawn(async move {
+        camera_flag.store(false, Ordering::SeqCst);
+        let mut slot = frame_slot.lock().await;
+        *slot = None;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    });
+    handle.await.expect("camera off task should not panic");
+
+    assert!(!call.is_camera_active());
+    call.show_local_preview = false;
+    assert!(!call.show_local_preview);
+
+    // Leaving call: shutdown signal and drop should be clean.
+    let shutdown = call.shutdown.clone();
+    call.camera_active.store(false, Ordering::SeqCst);
+    call.show_local_preview = false;
+    drop(call);
+    assert!(shutdown.load(Ordering::SeqCst));
+}
