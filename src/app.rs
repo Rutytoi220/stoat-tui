@@ -2,16 +2,32 @@ use crate::api::models::{
     EditUserRequest, LoginResponse, Message, Presence, RelationshipStatus, UserProfileUpdate, UserStatus,
 };
 use crate::api::DeltaClient;
-use crate::config::{Config, SavedAccount};
+use crate::config::{AccountId, Config, SavedAccount, ScopedId};
 use crate::event::AppEvent;
 use crate::gateway::messages::ServerMessage;
 use crate::gateway::{BonfireClient, GatewayEvent};
 use crate::state::{ActiveRail, AppState, Focus, GatewayStatus, LoginStep, LoginTab, PaletteItemType, SettingsEditTarget};
 use crate::{log_debug, log_error, log_info, log_warn};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{mpsc, Mutex};
+
+/// Outbound command routed strictly to an individual account's backend task.
+#[derive(Debug, Clone)]
+pub enum BackendCommand {
+    SendMessage { channel_id: String, content: String },
+    FetchHistory { channel_id: String, limit: usize },
+    MarkRead { channel_id: String },
+    Shutdown,
+}
+
+/// Handle to an isolated per-account backend worker.
+#[derive(Clone)]
+pub struct AccountHandle {
+    pub account_id: AccountId,
+    pub cmd_tx: mpsc::UnboundedSender<BackendCommand>,
+}
 
 pub struct AccountRuntime {
     pub account_id: String,
@@ -26,6 +42,7 @@ pub struct App {
     pub event_tx: mpsc::Sender<AppEvent>,
     pub gateway_handle: Option<tokio::task::JoinHandle<()>>,
     pub accounts: HashMap<String, AccountRuntime>,
+    pub account_handles: BTreeMap<AccountId, AccountHandle>,
     pub account_clients: Arc<StdMutex<HashMap<String, DeltaClient>>>,
     pub pending_call_cleanups: Vec<tokio::task::JoinHandle<()>>,
     pub last_video_preview_encode: Option<std::time::Instant>,
@@ -48,10 +65,36 @@ impl App {
         state.image_cache = Some(crate::ui::images::ImageCache::new(picker));
 
         let mut accounts = HashMap::new();
+        let mut account_handles = BTreeMap::new();
         let mut initial_clients = HashMap::new();
-        for acc in &state.config.accounts {
+        for acc in state.config.resolved_accounts() {
             let client = DeltaClient::new(acc.api_url.clone(), Some(acc.token.clone()), acc.is_bot);
             initial_clients.insert(acc.id.clone(), client.clone());
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
+            let worker_acc_id = AccountId(acc.id.clone());
+            let worker_client = client.clone();
+            tokio::spawn(async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    match cmd {
+                        BackendCommand::SendMessage { channel_id, content } => {
+                            let _ = worker_client.send_message(&channel_id, &content).await;
+                        }
+                        BackendCommand::FetchHistory { channel_id, limit } => {
+                            let _ = worker_client.fetch_messages(&channel_id, limit as u32).await;
+                        }
+                        BackendCommand::MarkRead { .. } => {}
+                        BackendCommand::Shutdown => break,
+                    }
+                }
+                log_debug!("Account worker [{}] shut down", worker_acc_id);
+            });
+            account_handles.insert(
+                AccountId(acc.id.clone()),
+                AccountHandle {
+                    account_id: AccountId(acc.id.clone()),
+                    cmd_tx,
+                },
+            );
             accounts.insert(
                 acc.id.clone(),
                 AccountRuntime {
@@ -165,6 +208,7 @@ impl App {
             event_tx,
             gateway_handle: None,
             accounts,
+            account_handles,
             account_clients,
             pending_call_cleanups: Vec::new(),
             last_video_preview_encode: None,
@@ -612,6 +656,7 @@ impl App {
             AppEvent::ApiCurrentUser(user) => {
                 self.state.user_accounts.insert(user.id.clone(), account_id.to_string());
                 self.state.account_users.insert(account_id.to_string(), user.clone());
+                self.state.account_state_mut(&AccountId(account_id.to_string())).current_user = Some(user.clone());
                 self.state.sync_user_relationships(account_id, &user);
                 self.state.users.insert(user.id.clone(), user.clone());
                 if account_id == self.state.active_account_id || self.state.current_user.is_none() {
@@ -2561,9 +2606,26 @@ impl App {
 
 
 
-        // Direct Pane Navigation (Alt+1..4)
-        if key.modifiers.contains(KeyModifiers::ALT) {
+        // Direct Account Filtering (Alt+0 = All, Alt+1..9 = Nth account) when multiple accounts exist;
+        // falls back to Alt+1..5 pane jumps in single-account mode.
+        if key.modifiers.contains(KeyModifiers::ALT) && self.state.focus != Focus::Input {
+            let multi_account = self.state.config.accounts.len() > 1;
             match key.code {
+                KeyCode::Char('0') if multi_account => {
+                    self.state.active_account_filter = None;
+                    self.state.set_status("Showing all accounts");
+                    return;
+                }
+                KeyCode::Char(c) if multi_account && ('1'..='9').contains(&c) => {
+                    let idx = (c as u8 - b'1') as usize;
+                    if let Some(acc) = self.state.config.accounts.get(idx).cloned() {
+                        self.state.active_account_filter = Some(AccountId(acc.id.clone()));
+                        self.state.active_account_id = acc.id.clone();
+                        self.state.current_user = self.state.account_users.get(&acc.id).cloned();
+                        self.state.set_status(format!("Account filter: {}", acc.label));
+                    }
+                    return;
+                }
                 KeyCode::Char('1') => {
                     self.state.focus = Focus::Servers;
                     return;
@@ -3036,6 +3098,7 @@ impl App {
             GatewayEvent::Connecting => {
                 log_info!("Gateway [{}] connecting", account_id);
                 self.state.account_gateway_statuses.insert(account_id.to_string(), GatewayStatus::Connecting);
+                self.state.account_state_mut(&AccountId(account_id.to_string())).gateway_status = GatewayStatus::Connecting;
                 if account_id == self.state.active_account_id {
                     self.state.gateway_status = GatewayStatus::Connecting;
                 }
@@ -3043,6 +3106,7 @@ impl App {
             GatewayEvent::Connected => {
                 log_info!("Gateway [{}] connected", account_id);
                 self.state.account_gateway_statuses.insert(account_id.to_string(), GatewayStatus::Connecting);
+                self.state.account_state_mut(&AccountId(account_id.to_string())).gateway_status = GatewayStatus::Connecting;
                 if account_id == self.state.active_account_id {
                     self.state.gateway_status = GatewayStatus::Connecting;
                 }
@@ -3051,11 +3115,13 @@ impl App {
                 log_info!("Gateway [{}] authenticated: status set to ● Online", account_id);
                 self.state.clear_mock_data();
                 self.state.account_gateway_statuses.insert(account_id.to_string(), GatewayStatus::Connected { latency_ms: 20 });
+                self.state.account_state_mut(&AccountId(account_id.to_string())).gateway_status = GatewayStatus::Connected { latency_ms: 20 };
                 self.state.gateway_status = GatewayStatus::Connected { latency_ms: 20 };
                 self.state.set_status("● Online");
             }
             GatewayEvent::Latency(ms) => {
                 self.state.account_gateway_statuses.insert(account_id.to_string(), GatewayStatus::Connected { latency_ms: ms });
+                self.state.account_state_mut(&AccountId(account_id.to_string())).gateway_status = GatewayStatus::Connected { latency_ms: ms };
                 if account_id == self.state.active_account_id || matches!(self.state.gateway_status, GatewayStatus::Connected { .. }) {
                     self.state.gateway_status = GatewayStatus::Connected { latency_ms: ms };
                 }
@@ -3063,6 +3129,7 @@ impl App {
             GatewayEvent::Disconnected(reason) => {
                 log_warn!("Gateway [{}] disconnected: {}", account_id, reason);
                 self.state.account_gateway_statuses.insert(account_id.to_string(), GatewayStatus::Disconnected(reason.clone()));
+                self.state.account_state_mut(&AccountId(account_id.to_string())).gateway_status = GatewayStatus::Disconnected(reason.clone());
                 let any_connected = self.state.account_gateway_statuses.iter().any(|(id, st)| {
                     id != account_id && matches!(st, GatewayStatus::Connected { .. })
                 });
@@ -3276,12 +3343,26 @@ impl App {
                         .map(|c| c.channel_type == "DirectMessage")
                         .unwrap_or(false);
                     let is_mention = self.state.message_mentions_user(account_id, &m);
+                    let scoped_chan = ScopedId::new(account_id, channel_id.clone());
+                    self.state.insert_scoped_message(&scoped_chan, m.clone());
                     self.state.upsert_message(&channel_id, m);
 
                     if !is_active_channel && !is_self {
                         *self.state.unread_counts.entry(channel_id.clone()).or_insert(0) += 1;
+                        *self
+                            .state
+                            .account_state_mut(&scoped_chan.account_id)
+                            .unread_counts
+                            .entry(channel_id.clone())
+                            .or_insert(0) += 1;
                         if is_mention || is_dm {
-                            *self.state.mention_counts.entry(channel_id).or_insert(0) += 1;
+                            *self.state.mention_counts.entry(channel_id.clone()).or_insert(0) += 1;
+                            *self
+                                .state
+                                .account_state_mut(&scoped_chan.account_id)
+                                .mention_counts
+                                .entry(channel_id)
+                                .or_insert(0) += 1;
                         }
                     } else if self.state.chat_scroll_offset == 0 {
                         // Keep at bottom

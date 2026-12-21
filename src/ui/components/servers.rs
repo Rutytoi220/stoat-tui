@@ -109,10 +109,16 @@ impl<'a> Widget for ServersRail<'a> {
             cur_y += 2;
         }
 
-        // 3. Server list
+        // 3. Server list (respects optional active_account_filter)
+        let multi_account = self.state.config.accounts.len() > 1;
         let servers = self.state.servers.clone();
         let bottom_limit = if borderless { area.bottom() } else { area.bottom().saturating_sub(1) };
         for (idx, server) in servers.iter().enumerate() {
+            if let Some(ref filter) = self.state.active_account_filter {
+                if self.state.account_for_server(&server.id) != filter.as_str() {
+                    continue;
+                }
+            }
             if cur_y >= bottom_limit {
                 break;
             }
@@ -152,6 +158,9 @@ impl<'a> Widget for ServersRail<'a> {
 
             if is_server_active {
                 crate::ui::put_cell(buf, area, start_x, cur_y, '▌', Style::default().fg(theme.primary).add_modifier(Modifier::BOLD));
+            } else if multi_account {
+                let acc_color = self.state.account_accent_color(self.state.account_for_server(&server.id));
+                crate::ui::put_cell(buf, area, start_x, cur_y, '●', Style::default().fg(acc_color));
             }
 
             let server_box = if borderless && inner_width >= 10 {

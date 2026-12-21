@@ -20,6 +20,11 @@ impl<'a> ChannelsSidebar<'a> {
             ActiveRail::DirectMessages => {
                 for dm in &self.state.dms {
                     let acc_id = self.state.account_for_channel(&dm.id);
+                    if let Some(ref filter) = self.state.active_account_filter {
+                        if filter.as_str() != acc_id {
+                            continue;
+                        }
+                    }
                     let cur_user_id = self.state.current_user_for_account(acc_id).map(|u| u.id.as_str());
                     let instance_tag = self.state.instance_tag_for_account(acc_id).map(str::to_string);
 

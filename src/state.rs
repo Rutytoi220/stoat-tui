@@ -1,4 +1,5 @@
 use crate::api::models::{Category, Channel, Member, MemberId, Message, Presence, RelationshipStatus, Role, Server, User, UserStatus};
+pub use crate::config::{AccountConfig, AccountId, ScopedId};
 use crate::config::Config;
 use crate::ui::theme::Theme;
 use crate::voice::{ActiveCallState, VoiceParticipant};
@@ -6,9 +7,43 @@ use chrono::Utc;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use ratatui::layout::Rect;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+
+/// Isolated per-account state caches so raw IDs from different Stoat instances never collide.
+#[derive(Debug, Clone)]
+pub struct AccountState {
+    pub current_user: Option<User>,
+    pub gateway_status: GatewayStatus,
+    pub autumn_url: String,
+    pub servers: Vec<Server>,
+    pub channels: HashMap<String, Channel>,
+    pub dms: Vec<Channel>,
+    pub users: HashMap<String, User>,
+    pub members: HashMap<String, Vec<Member>>,
+    pub messages: HashMap<String, Vec<Message>>,
+    pub unread_counts: HashMap<String, usize>,
+    pub mention_counts: HashMap<String, usize>,
+}
+
+impl Default for AccountState {
+    fn default() -> Self {
+        Self {
+            current_user: None,
+            gateway_status: GatewayStatus::Connecting,
+            autumn_url: "https://cdn.stoatusercontent.com".to_string(),
+            servers: Vec::new(),
+            channels: HashMap::new(),
+            dms: Vec::new(),
+            users: HashMap::new(),
+            members: HashMap::new(),
+            messages: HashMap::new(),
+            unread_counts: HashMap::new(),
+            mention_counts: HashMap::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsEditTarget {
@@ -205,6 +240,10 @@ pub struct AppState {
 
     // Multi-Account / Multi-Instance Tracking
     pub active_account_id: String,
+    pub active_account_filter: Option<AccountId>,
+    pub selected_server: Option<ScopedId>,
+    pub selected_channel: Option<ScopedId>,
+    pub account_states: BTreeMap<AccountId, AccountState>,
     pub account_api_urls: HashMap<String, String>,
     pub account_labels: HashMap<String, Option<String>>,
     pub account_users: HashMap<String, User>,
@@ -304,6 +343,11 @@ impl AppState {
             .entry(active_account_id.clone())
             .or_insert_with(|| crate::config::short_instance_label(&initial_api));
 
+        let mut account_states = BTreeMap::new();
+        for acc in config.resolved_accounts() {
+            account_states.insert(AccountId(acc.id), AccountState::default());
+        }
+
         let mut state = Self {
             config,
             theme,
@@ -383,6 +427,10 @@ impl AppState {
             login_loading: false,
 
             active_account_id,
+            active_account_filter: None,
+            selected_server: None,
+            selected_channel: None,
+            account_states,
             account_api_urls,
             account_labels,
             account_users: HashMap::new(),
@@ -466,6 +514,67 @@ impl AppState {
     /// while preserving the relative order of all other DMs/Groups.
     pub fn sort_dms_saved_notes_first(&mut self) {
         self.dms.sort_by_key(|ch| !ch.is_saved_messages());
+    }
+
+    pub fn account_state(&self, account_id: &AccountId) -> Option<&AccountState> {
+        self.account_states.get(account_id)
+    }
+
+    pub fn account_state_mut(&mut self, account_id: &AccountId) -> &mut AccountState {
+        self.account_states.entry(account_id.clone()).or_default()
+    }
+
+    pub fn insert_scoped_message(&mut self, target: &ScopedId, msg: Message) {
+        let entry = self
+            .account_state_mut(&target.account_id)
+            .messages
+            .entry(target.id.clone())
+            .or_default();
+        if let Some(pos) = entry.iter().position(|m| m.id == msg.id) {
+            entry[pos] = msg;
+        } else {
+            entry.push(msg);
+        }
+    }
+
+    pub fn scoped_messages(&self, target: &ScopedId) -> Option<&[Message]> {
+        self.account_states
+            .get(&target.account_id)
+            .and_then(|s| s.messages.get(&target.id))
+            .map(Vec::as_slice)
+    }
+
+    pub fn scoped_unread_count(&self, target: &ScopedId) -> usize {
+        self.account_states
+            .get(&target.account_id)
+            .and_then(|s| s.unread_counts.get(&target.id).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn scoped_mention_count(&self, target: &ScopedId) -> usize {
+        self.account_states
+            .get(&target.account_id)
+            .and_then(|s| s.mention_counts.get(&target.id).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn scoped_image_key(account_id: &str, kind: &str, asset_id: &str) -> String {
+        format!("{}:{}:{}", kind, account_id, asset_id)
+    }
+
+    pub fn account_accent_color(&self, account_id: &str) -> ratatui::style::Color {
+        let resolved = self.config.resolved_accounts();
+        if let Some((idx, acc)) = resolved.iter().enumerate().find(|(_, a)| a.id == account_id) {
+            if let Some(ref hex) = acc.accent_color {
+                let c = crate::config::parse_hex_color(hex);
+                if c != ratatui::style::Color::Reset {
+                    return c;
+                }
+            }
+            let hex = crate::config::DEFAULT_ACCOUNT_ACCENTS[idx % crate::config::DEFAULT_ACCOUNT_ACCENTS.len()];
+            return crate::config::parse_hex_color(hex);
+        }
+        self.theme.accent
     }
 
     /// Returns `true` if `msg` directly @mentions the authenticated user on `account_id`

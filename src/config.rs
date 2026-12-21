@@ -12,20 +12,91 @@ use std::os::unix::fs::PermissionsExt;
 pub const DEFAULT_STOAT_API: &str = "https://api.stoat.chat";
 pub const DEFAULT_REVOLT_API: &str = "https://api.revolt.chat";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub const DEFAULT_ACCOUNT_ACCENTS: [&str; 6] = [
+    "#5970FD", // Blurple
+    "#FD6671", // Coral
+    "#23A55A", // Emerald
+    "#F0B232", // Amber
+    "#00A8FC", // Cyan
+    "#9B59B6", // Purple
+];
+
+/// Strongly typed account identifier (e.g. `"primary"`, `"alpha-node"`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AccountId(pub String);
+
+impl AccountId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for AccountId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for AccountId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for AccountId {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for AccountId {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+/// Account-scoped resource identifier preventing raw ID collisions across instances.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ScopedId {
+    pub account_id: AccountId,
+    pub id: String,
+}
+
+impl ScopedId {
+    pub fn new(account_id: impl Into<AccountId>, id: impl Into<String>) -> Self {
+        Self {
+            account_id: account_id.into(),
+            id: id.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedAccount {
     pub id: String,
     #[serde(default)]
     pub label: String,
     pub api_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdn_url: Option<String>,
     pub token: String,
     #[serde(default)]
     pub is_bot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    #[serde(default)]
+    pub last_in_dm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
 }
+
+pub type AccountConfig = SavedAccount;
 
 /// Extracts the full hostname (without scheme, path, or port) from an API URL.
 pub fn instance_host(api_url: &str) -> String {
@@ -280,8 +351,13 @@ impl Config {
                         id: "primary".to_string(),
                         label,
                         api_url: self.api_url.trim_end_matches('/').to_string(),
+                        ws_url: self.gateway_url.clone(),
+                        cdn_url: None,
                         token: trimmed.to_string(),
                         is_bot: self.is_bot,
+                        accent_color: None,
+                        last_in_dm: self.last_in_dm,
+                        last_channel_id: self.last_channel_id.clone(),
                         user_id: None,
                         username: None,
                     });
@@ -296,6 +372,81 @@ impl Config {
                 }
             }
         }
+    }
+
+    /// Returns normalized, deduplicated account configs without mutating `self`.
+    /// Falls back to a single `"default"` account when only legacy top-level `token` is set.
+    pub fn resolved_accounts(&self) -> Vec<AccountConfig> {
+        if !self.accounts.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            let multi = self.accounts.len() > 1;
+            let mut out = Vec::with_capacity(self.accounts.len());
+            for (idx, acc) in self.accounts.iter().enumerate() {
+                let raw_base = acc
+                    .id
+                    .trim()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                    .collect::<String>();
+                let base = if raw_base.is_empty() {
+                    format!("account-{}", idx + 1)
+                } else {
+                    raw_base
+                };
+                let mut id = base.clone();
+                let mut n = 2usize;
+                while !seen.insert(id.clone()) {
+                    id = format!("{}-{}", base, n);
+                    n += 1;
+                }
+                let label = if acc.label.trim().is_empty() {
+                    short_instance_label(&acc.api_url).unwrap_or_else(|| id.clone())
+                } else {
+                    acc.label.clone()
+                };
+                let accent_color = acc.accent_color.clone().or_else(|| {
+                    multi.then(|| DEFAULT_ACCOUNT_ACCENTS[idx % DEFAULT_ACCOUNT_ACCENTS.len()].to_string())
+                });
+                out.push(AccountConfig {
+                    id,
+                    label,
+                    api_url: acc.api_url.trim().trim_end_matches('/').to_string(),
+                    ws_url: acc.ws_url.clone(),
+                    cdn_url: acc.cdn_url.clone(),
+                    token: acc.token.clone(),
+                    is_bot: acc.is_bot,
+                    accent_color,
+                    last_in_dm: acc.last_in_dm,
+                    last_channel_id: acc.last_channel_id.clone(),
+                    user_id: acc.user_id.clone(),
+                    username: acc.username.clone(),
+                });
+            }
+            return out;
+        }
+
+        if let Some(ref tok) = self.token {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                let label = short_instance_label(&self.api_url).unwrap_or_else(|| "default".to_string());
+                return vec![AccountConfig {
+                    id: "default".to_string(),
+                    label,
+                    api_url: self.api_url.trim().trim_end_matches('/').to_string(),
+                    ws_url: self.gateway_url.clone(),
+                    cdn_url: None,
+                    token: trimmed.to_string(),
+                    is_bot: self.is_bot,
+                    accent_color: None,
+                    last_in_dm: self.last_in_dm,
+                    last_channel_id: self.last_channel_id.clone(),
+                    user_id: None,
+                    username: None,
+                }];
+            }
+        }
+
+        Vec::new()
     }
 
     /// Inserts or updates a saved account, returning its stable `account_id`.
@@ -315,8 +466,13 @@ impl Config {
                 id: id.clone(),
                 label,
                 api_url: normalized_url.clone(),
+                ws_url: self.gateway_url.clone(),
+                cdn_url: None,
                 token: trimmed_tok.clone(),
                 is_bot,
+                accent_color: None,
+                last_in_dm: self.last_in_dm,
+                last_channel_id: self.last_channel_id.clone(),
                 user_id: None,
                 username: None,
             };
@@ -350,8 +506,13 @@ impl Config {
             id: candidate.clone(),
             label,
             api_url: normalized_url,
+            ws_url: None,
+            cdn_url: None,
             token: trimmed_tok,
             is_bot,
+            accent_color: None,
+            last_in_dm: false,
+            last_channel_id: None,
             user_id: None,
             username: None,
         });

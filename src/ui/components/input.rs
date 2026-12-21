@@ -23,6 +23,17 @@ impl<'a> Widget for MessageInput<'a> {
         let is_focused = self.state.focus == Focus::Input;
         let theme = &self.state.theme;
         let borderless = area.width < 24 || area.height < 5;
+        let active_acc_id = self.state.account_for_active_channel();
+        let multi_account = self.state.config.accounts.len() > 1;
+        let acc_color = self.state.account_accent_color(active_acc_id);
+        let acc_label = self
+            .state
+            .config
+            .accounts
+            .iter()
+            .find(|a| a.id == active_acc_id)
+            .map(|a| a.label.as_str())
+            .unwrap_or(active_acc_id);
 
         let ch_name = self
             .state
@@ -41,7 +52,7 @@ impl<'a> Widget for MessageInput<'a> {
             Color::Rgb(32, 34, 37)
         };
         let border_style = if is_focused {
-            ratatui::style::Style::default().fg(theme.accent)
+            ratatui::style::Style::default().fg(if multi_account { acc_color } else { theme.accent })
         } else {
             ratatui::style::Style::default().fg(theme.border_unfocused)
         };
@@ -51,12 +62,23 @@ impl<'a> Widget for MessageInput<'a> {
         } else {
             let char_count = self.state.input_buffer.chars().count();
             let counter_text = format!(" {}/2000 ", char_count);
+            let title_top = if multi_account {
+                if is_focused {
+                    format!(" ✎ Message • ● {} ", acc_label)
+                } else {
+                    format!(" ● {} ", acc_label)
+                }
+            } else if is_focused {
+                " ✎ Message ".to_string()
+            } else {
+                String::new()
+            };
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(border_style)
                 .style(ratatui::style::Style::default().bg(surface_bg))
-                .title_top(if is_focused { " ✎ Message " } else { "" })
+                .title_top(title_top)
                 .title_bottom(ratatui::text::Line::from(counter_text).right_aligned());
             let inner = block.inner(area);
             block.render(area, buf);

@@ -2636,6 +2636,7 @@ async fn test_leave_call_fallback_and_app_shutdown_leaves_call() {
         is_bot: false,
         user_id: None,
         username: None,
+        ..Default::default()
     }];
     let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
     let mut app = stoat_tui::app::App::new(cfg, tx, picker);
@@ -4530,6 +4531,147 @@ async fn test_concord_keyboard_navigation_leader_and_input_isolation() {
     assert_eq!(app.state.input_buffer, "1234jki ");
     assert_eq!(app.state.focus, Focus::Input);
     assert!(!app.state.leader_active);
+}
+
+#[tokio::test]
+async fn test_milestone1_multi_account_config_isolation_filtering_and_disconnect() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use stoat_tui::api::models::Message;
+    use stoat_tui::config::{AccountId, Config, ScopedId};
+    use stoat_tui::event::AppEvent;
+    use stoat_tui::gateway::messages::ServerMessage;
+    use stoat_tui::gateway::GatewayEvent;
+    use stoat_tui::state::{AppState, Focus, GatewayStatus};
+
+    // 1. Legacy single-account TOML deserializes cleanly and preserves transparent_bg = true
+    let legacy_toml = r#"
+        api_url = "https://api.stoat.chat"
+        token = "legacy_tok"
+        transparent_bg = true
+    "#;
+    let legacy_cfg: Config = toml::from_str(legacy_toml).expect("Legacy TOML should parse");
+    assert!(legacy_cfg.transparent_bg);
+    let resolved_legacy = legacy_cfg.resolved_accounts();
+    assert_eq!(resolved_legacy.len(), 1);
+    assert_eq!(resolved_legacy[0].id, "default");
+    assert_eq!(resolved_legacy[0].token, "legacy_tok");
+
+    // 2. Multi-account [[accounts]] TOML parses two distinct accounts with distinct default accents
+    let multi_toml = r#"
+        transparent_bg = true
+
+        [[accounts]]
+        id = "alpha-node"
+        label = "alpha-node"
+        api_url = "https://alpha-node.example.ts.net/api"
+        ws_url = "wss://alpha-node.example.ts.net/ws"
+        token = "tok_alpha"
+
+        [[accounts]]
+        id = "primary"
+        label = "stoat.chat"
+        api_url = "https://api.stoat.chat"
+        token = "tok_primary"
+    "#;
+    let multi_cfg: Config = toml::from_str(multi_toml).expect("Multi-account TOML should parse");
+    let resolved = multi_cfg.resolved_accounts();
+    assert_eq!(resolved.len(), 2);
+    assert_eq!(resolved[0].id, "alpha-node");
+    assert_eq!(resolved[1].id, "primary");
+    assert_ne!(resolved[0].accent_color, resolved[1].accent_color);
+
+    // 3. ScopedId keeps identical raw channel_id / user_id values completely isolated
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut app = stoat_tui::app::App::new(multi_cfg, tx, picker);
+    app.state.show_login_modal = false;
+    app.state.focus = Focus::Chat;
+    app.state.active_channel_id = Some("other_chan".into());
+
+    assert_eq!(app.account_handles.len(), 2);
+    assert!(app.account_handles.contains_key(&AccountId("alpha-node".into())));
+    assert!(app.account_handles.contains_key(&AccountId("primary".into())));
+
+    let scoped_alpha = ScopedId::new("alpha-node", "shared_chan");
+    let scoped_primary = ScopedId::new("primary", "shared_chan");
+
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "alpha-node".into(),
+        event: Box::new(AppEvent::Gateway(GatewayEvent::MessageReceived(
+            ServerMessage::Message(Message {
+                id: "m_a1".into(),
+                channel: "shared_chan".into(),
+                author: "shared_user".into(),
+                content: Some("from alpha".into()),
+                ..Default::default()
+            }),
+        ))),
+    })
+    .await;
+
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "primary".into(),
+        event: Box::new(AppEvent::Gateway(GatewayEvent::MessageReceived(
+            ServerMessage::Message(Message {
+                id: "m_p1".into(),
+                channel: "shared_chan".into(),
+                author: "shared_user".into(),
+                content: Some("from primary".into()),
+                ..Default::default()
+            }),
+        ))),
+    })
+    .await;
+
+    assert_eq!(
+        app.state.scoped_messages(&scoped_alpha).unwrap()[0].content.as_deref(),
+        Some("from alpha")
+    );
+    assert_eq!(
+        app.state.scoped_messages(&scoped_primary).unwrap()[0].content.as_deref(),
+        Some("from primary")
+    );
+    assert_eq!(app.state.scoped_unread_count(&scoped_alpha), 1);
+    assert_eq!(app.state.scoped_unread_count(&scoped_primary), 1);
+    assert_ne!(
+        AppState::scoped_image_key("alpha-node", "avatar", "shared_user"),
+        AppState::scoped_image_key("primary", "avatar", "shared_user")
+    );
+
+    // 4. Alt+1 / Alt+2 / Alt+0 filter accounts outside Focus::Input, never while typing
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT))).await;
+    assert_eq!(app.state.active_account_filter, Some(AccountId("alpha-node".into())));
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT))).await;
+    assert_eq!(app.state.active_account_filter, Some(AccountId("primary".into())));
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::ALT))).await;
+    assert_eq!(app.state.active_account_filter, None);
+
+    app.state.focus = Focus::Input;
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT))).await;
+    assert_eq!(app.state.active_account_filter, None);
+    app.state.focus = Focus::Chat;
+
+    // 5. Disconnect on alpha-node leaves primary connected and untouched
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "primary".into(),
+        event: Box::new(AppEvent::Gateway(GatewayEvent::Authenticated)),
+    })
+    .await;
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "alpha-node".into(),
+        event: Box::new(AppEvent::Gateway(GatewayEvent::Disconnected("network reset".into()))),
+    })
+    .await;
+
+    assert!(matches!(
+        app.state.account_state(&AccountId("alpha-node".into())).unwrap().gateway_status,
+        GatewayStatus::Disconnected(_)
+    ));
+    assert!(matches!(
+        app.state.account_state(&AccountId("primary".into())).unwrap().gateway_status,
+        GatewayStatus::Connected { .. }
+    ));
+    assert!(matches!(app.state.gateway_status, GatewayStatus::Connected { .. }));
 }
 
 #[tokio::test]
