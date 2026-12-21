@@ -24,6 +24,7 @@ pub enum AppEvent {
     ApiCurrentUser(User),
     ApiUserFetched(User),
     ApiDmsFetched(Vec<Channel>),
+    SavedNotesFetched(Channel),
     ApiSessionExpired,
     StartGateway { token: String, gateway_url: Option<String> },
     VideoFrameReady,

@@ -1014,6 +1014,21 @@ impl DeltaClient {
         Ok(channel)
     }
 
+    /// Opens (or creates) the Saved Notes (`SavedMessages`) channel for the authenticated user.
+    pub async fn open_saved_notes(&self, user_id: &str) -> Result<Channel> {
+        match self.open_dm(user_id).await {
+            Ok(ch) => Ok(ch),
+            Err(primary_err) => {
+                if user_id != "@me" {
+                    if let Ok(ch) = self.open_dm("@me").await {
+                        return Ok(ch);
+                    }
+                }
+                Err(primary_err)
+            }
+        }
+    }
+
     pub async fn create_group(
         &self,
         name: &str,

@@ -228,10 +228,12 @@ fn render_modals(f: &mut Frame, state: &mut AppState, size: Rect) {
     }
 }
 
-fn populate_server_rects(state: &mut AppState, rail_rect: Rect, borderless: bool) {
+fn populate_server_rects(state: &mut AppState, rail_rect: Rect, _borderless: bool) {
     state.rect_server_items.clear();
+    // Always match ServersRail::render's exact borderless threshold and y offsets
+    let borderless = rail_rect.width < 24 || rail_rect.height < 10;
     let y_start = if borderless { rail_rect.top() } else { rail_rect.top() + 1 };
-    let y_step = if rail_rect.height < 10 { 1 } else { 2 };
+    let y_step: u16 = if rail_rect.height < 10 { 1 } else { 2 };
     if y_start < rail_rect.bottom() {
         state.rect_server_items.push((
             None,
@@ -243,13 +245,14 @@ fn populate_server_rects(state: &mut AppState, rail_rect: Rect, borderless: bool
             },
         ));
     }
-    let mut sy = if borderless {
-        y_start + if rail_rect.height < 10 { 1 } else { 2 }
+    let mut sy = y_start + y_step + if !borderless { 2 } else { 0 };
+    let bottom_limit = if borderless {
+        rail_rect.bottom()
     } else {
-        rail_rect.top() + 4
+        rail_rect.bottom().saturating_sub(1)
     };
     for server in &state.servers {
-        if sy >= rail_rect.bottom() {
+        if sy >= bottom_limit {
             break;
         }
         state.rect_server_items.push((

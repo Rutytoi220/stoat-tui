@@ -38,7 +38,7 @@ impl<'a> Widget for ScreenPickerModal<'a> {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.accent))
-            .style(Style::default().bg(theme.sidebar_bg));
+            .style(Style::default().bg(theme.modal_bg));
         let inner = block.inner(area);
         block.render(area, buf);
 
@@ -96,7 +96,7 @@ impl<'a> Widget for ScreenPickerModal<'a> {
                             .bg(theme.primary)
                             .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(theme.text).bg(theme.sidebar_bg)
+                        Style::default().fg(theme.text).bg(theme.modal_bg)
                     };
                     for x in inner.left()..inner.right() {
                         crate::ui::put_cell(buf, inner, x, cur_y, ' ', row_style);
@@ -125,7 +125,7 @@ impl<'a> Widget for ScreenPickerModal<'a> {
                             .bg(theme.primary)
                             .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(theme.text).bg(theme.sidebar_bg)
+                        Style::default().fg(theme.text).bg(theme.modal_bg)
                     };
                     for x in inner.left()..inner.right() {
                         crate::ui::put_cell(buf, inner, x, cur_y, ' ', row_style);

@@ -29,7 +29,7 @@ impl<'a> Widget for ConfirmDeleteModal<'a> {
         Clear.render(area, buf);
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
-                buf[(x, y)].set_char(' ').set_bg(theme.sidebar_bg);
+                buf[(x, y)].set_char(' ').set_bg(theme.modal_bg);
             }
         }
 

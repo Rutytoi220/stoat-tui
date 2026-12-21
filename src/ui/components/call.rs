@@ -748,7 +748,11 @@ impl<'a> Widget for CallStage<'a> {
                 height: card_h,
             };
 
-            let card_bg = Color::Rgb(30, 31, 34);
+            let card_bg = if self.state.theme.bg == Color::Reset {
+                Color::Reset
+            } else {
+                Color::Rgb(30, 31, 34)
+            };
             for cy in card_rect.top()..card_rect.bottom() {
                 for cx in card_rect.left()..card_rect.right() {
                     crate::ui::put_cell(buf, card_rect, cx, cy, ' ', Style::default().bg(card_bg));

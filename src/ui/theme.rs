@@ -10,6 +10,7 @@ pub struct Theme {
     pub bg_surface: Color,
     pub sidebar_bg: Color,
     pub rail_bg: Color,
+    pub modal_bg: Color,
     pub text: Color,
     pub muted: Color,
 
@@ -27,11 +28,25 @@ pub struct Theme {
 
 impl Theme {
     pub fn from_config(cfg: &ThemeConfig) -> Self {
+        Self::from_config_with_transparency(cfg, false)
+    }
+
+    pub fn from_config_with_transparency(cfg: &ThemeConfig, transparent_bg: bool) -> Self {
         let primary = parse_hex_color(&cfg.primary);
         let accent = parse_hex_color(&cfg.accent);
-        let bg = parse_hex_color(&cfg.background);
-        let sidebar_bg = parse_hex_color(&cfg.sidebar_bg);
-        let rail_bg = parse_hex_color(&cfg.rail_bg);
+        let parsed_sidebar = parse_hex_color(&cfg.sidebar_bg);
+        let modal_bg = if parsed_sidebar == Color::Reset {
+            Color::Rgb(32, 32, 38)
+        } else {
+            parsed_sidebar
+        };
+        let (bg, bg_surface, sidebar_bg, rail_bg) = if transparent_bg {
+            (Color::Reset, Color::Reset, Color::Reset, Color::Reset)
+        } else {
+            let bg = parse_hex_color(&cfg.background);
+            let rail_bg = parse_hex_color(&cfg.rail_bg);
+            (bg, parsed_sidebar, parsed_sidebar, rail_bg)
+        };
         let text = parse_hex_color(&cfg.text);
         let muted = parse_hex_color(&cfg.muted);
 
@@ -39,9 +54,10 @@ impl Theme {
             primary,
             accent,
             bg,
-            bg_surface: sidebar_bg,
+            bg_surface,
             sidebar_bg,
             rail_bg,
+            modal_bg,
             text,
             muted,
             border_focused: primary,

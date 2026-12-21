@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Widget};
 
 pub const PROFILE_ITEM_COUNT: usize = 8;
-pub const SETTINGS_ITEM_COUNT: usize = 6;
+pub const SETTINGS_ITEM_COUNT: usize = 7;
 
 pub struct SettingsModal<'a> {
     state: &'a AppState,
@@ -31,7 +31,7 @@ impl<'a> Widget for SettingsModal<'a> {
 
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
-                buf[(x, y)].set_char(' ').set_bg(theme.sidebar_bg);
+                buf[(x, y)].set_char(' ').set_bg(theme.modal_bg);
             }
         }
 
@@ -201,6 +201,11 @@ impl<'a> Widget for SettingsModal<'a> {
                 if self.state.config.compact_mode { Color::Rgb(35, 165, 90) } else { theme.muted },
             ),
             (
+                if borderless { "Transp".into() } else { "Transparent Background".into() },
+                if self.state.config.transparent_bg { "[ON]".into() } else { "[OFF]".into() },
+                if self.state.config.transparent_bg { Color::Rgb(35, 165, 90) } else { theme.muted },
+            ),
+            (
                 if borderless { "Color".into() } else { "Accent Color Preset".into() },
                 if borderless {
                     preset_name.split_whitespace().next().unwrap_or(preset_name).to_string()
@@ -296,7 +301,7 @@ impl<'a> Widget for SettingsModal<'a> {
             let row_bg = if is_selected {
                 theme.item_selected_bg
             } else {
-                theme.sidebar_bg
+                theme.modal_bg
             };
 
             for rx in inner.left()..inner.right() {

@@ -60,6 +60,7 @@ impl<'a> Widget for ServersRail<'a> {
 
         // 1. Direct Messages Icon button (@)
         let is_dm_active = matches!(self.state.active_rail, ActiveRail::DirectMessages);
+        let dm_mentions: usize = self.state.dms.iter().map(|d| self.state.mention_counts.get(&d.id).copied().unwrap_or(0)).sum();
         let dm_unread: usize = self.state.dms.iter().map(|d| self.state.unread_counts.get(&d.id).copied().unwrap_or(0)).sum();
 
         let dm_style = if is_dm_active {
@@ -89,9 +90,13 @@ impl<'a> Widget for ServersRail<'a> {
             dm_style,
         );
 
-        // DM Unread pill
-        if dm_unread > 0 && inner_width > 4 {
-            crate::ui::put_cell(buf, area, start_x + inner_width - 1, cur_y, '●', Style::default().fg(theme.unread_badge));
+        // DM indicator: red dot ONLY for mentions/pings, subtle dot for normal unread
+        if inner_width > 4 {
+            if dm_mentions > 0 {
+                crate::ui::put_cell(buf, area, start_x + inner_width - 1, cur_y, '●', Style::default().fg(theme.unread_badge));
+            } else if dm_unread > 0 {
+                crate::ui::put_cell(buf, area, start_x + inner_width - 1, cur_y, '•', Style::default().fg(Color::Rgb(190, 195, 205)));
+            }
         }
 
         cur_y += y_step;
@@ -192,15 +197,21 @@ impl<'a> Widget for ServersRail<'a> {
                 }
             }
 
-            // Unread indicator for server channels
+            // Server indicator: red dot ONLY for @mentions/pings, subtle dot for normal unread
+            let mut srv_mentions = 0;
             let mut srv_unreads = 0;
             if let Some(cids) = self.state.server_channels.get(&server.id) {
                 for cid in cids {
+                    srv_mentions += self.state.mention_counts.get(cid).copied().unwrap_or(0);
                     srv_unreads += self.state.unread_counts.get(cid).copied().unwrap_or(0);
                 }
             }
-            if srv_unreads > 0 && inner_width > 4 {
-                crate::ui::put_cell(buf, area, start_x + inner_width - 1, cur_y, '●', Style::default().fg(theme.unread_badge));
+            if inner_width > 4 {
+                if srv_mentions > 0 {
+                    crate::ui::put_cell(buf, area, start_x + inner_width - 1, cur_y, '●', Style::default().fg(theme.unread_badge));
+                } else if srv_unreads > 0 {
+                    crate::ui::put_cell(buf, area, start_x + inner_width - 1, cur_y, '•', Style::default().fg(Color::Rgb(190, 195, 205)));
+                }
             }
 
             cur_y += y_step;

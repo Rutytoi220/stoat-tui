@@ -2197,6 +2197,11 @@ async fn test_settings_modal_shift_s_persistence_and_10x10_render() {
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))).await;
     assert!(app.state.config.compact_mode);
 
+    // Move to Transparent Background and toggle ON
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))).await;
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))).await;
+    assert!(app.state.config.transparent_bg);
+
     // Move to Accent Color Preset and cycle to Blurple
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))).await;
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))).await;
@@ -4152,6 +4157,293 @@ async fn test_delete_or_leave_group_endpoint_and_two_step_confirm() {
     assert!(!app.state.channels.contains_key("grp_del_2"));
     assert!(!app.state.dms.iter().any(|d| d.id == "grp_del_2"));
     assert_ne!(app.state.active_channel_id.as_deref(), Some("grp_del_2"));
+}
+
+#[tokio::test]
+async fn test_saved_notes_per_account_fetch_pin_and_render() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::Channel;
+    use stoat_tui::api::DeltaClient;
+    use stoat_tui::event::AppEvent;
+    use stoat_tui::state::ActiveRail;
+    use stoat_tui::ui;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Mock Delta GET /users/{id}/dm returning SavedMessages channel
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server_handle = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("GET /users/u_self/dm "), "Unexpected req: {}", req);
+        let body = r#"{"_id":"saved_primary","channel_type":"SavedMessages","user":"u_self"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let client = DeltaClient::new(api_url, Some("tok_saved".to_string()), false);
+    let saved = client.open_saved_notes("u_self").await.unwrap();
+    assert_eq!(saved.id, "saved_primary");
+    assert!(saved.is_saved_messages());
+    server_handle.await.unwrap();
+
+    // 2. Two accounts: primary (stoat.chat) and alpha-node, plus a regular DM
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let (cfg, _guard) = isolated_config(Some("tok_saved_app"));
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+    app.state.show_login_modal = false;
+    app.state.active_rail = ActiveRail::DirectMessages;
+    app.state.active_server_id = None;
+    app.state
+        .account_labels
+        .insert("alpha-node".to_string(), Some("alpha-node".to_string()));
+
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "primary".to_string(),
+        event: Box::new(AppEvent::ApiDmsFetched(vec![Channel {
+            id: "dm_other".to_string(),
+            channel_type: "DirectMessage".to_string(),
+            recipients: Some(vec!["u_other".to_string()]),
+            ..Default::default()
+        }])),
+    })
+    .await;
+
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "primary".to_string(),
+        event: Box::new(AppEvent::SavedNotesFetched(saved)),
+    })
+    .await;
+
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "alpha-node".to_string(),
+        event: Box::new(AppEvent::SavedNotesFetched(Channel {
+            id: "saved_alpha".to_string(),
+            channel_type: "SavedMessages".to_string(),
+            user: Some("u_alpha".to_string()),
+            ..Default::default()
+        })),
+    })
+    .await;
+
+    // Saved Notes are pinned before regular DMs
+    assert_eq!(app.state.dms.len(), 3);
+    assert!(app.state.dms[0].is_saved_messages());
+    assert!(app.state.dms[1].is_saved_messages());
+    assert_eq!(app.state.dms[2].id, "dm_other");
+
+    // 3. Render sidebar & header with alpha-node Saved Notes active
+    app.state.active_channel_id = Some("saved_alpha".to_string());
+    let backend = TestBackend::new(130, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| ui::render(f, &mut app.state))
+        .expect("Saved Notes render should succeed");
+    let buf_text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(buf_text.contains("Saved Notes"), "Missing Saved Notes label");
+    assert!(buf_text.contains("(alpha-node)"), "Missing alpha-node tag on Saved Notes");
+}
+
+#[tokio::test]
+async fn test_server_rail_click_alignment_transparent_bg_and_mention_badges() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Message, Server, User};
+    use stoat_tui::config::parse_hex_color;
+    use stoat_tui::event::AppEvent;
+    use stoat_tui::gateway::messages::ServerMessage;
+    use stoat_tui::gateway::GatewayEvent;
+    use stoat_tui::state::ActiveRail;
+    use stoat_tui::ui;
+
+    // 1. parse_hex_color supports transparent / reset / none
+    assert_eq!(parse_hex_color("transparent"), Color::Reset);
+    assert_eq!(parse_hex_color("RESET"), Color::Reset);
+    assert_eq!(parse_hex_color("none"), Color::Reset);
+
+    // 2. Transparent background applies Color::Reset across main surfaces while keeping modal_bg opaque
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let (mut cfg, _guard) = isolated_config(Some("tok_issue1"));
+    cfg.transparent_bg = true;
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+    app.state.show_login_modal = false;
+    assert_eq!(app.state.theme.bg, Color::Reset);
+    assert_eq!(app.state.theme.sidebar_bg, Color::Reset);
+    assert_eq!(app.state.theme.rail_bg, Color::Reset);
+    assert_ne!(app.state.theme.modal_bg, Color::Reset, "modal_bg must stay opaque when transparent_bg=true");
+
+    // Verify rendered SettingsModal keeps an opaque background fill even when transparent_bg=true
+    app.state.show_settings_modal = true;
+    let mut modal_term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    modal_term.draw(|f| ui::render(f, &mut app.state)).unwrap();
+    let center_cell = &modal_term.backend().buffer()[(50, 15)];
+    assert_ne!(center_cell.bg, Color::Reset, "SettingsModal background cell must stay opaque");
+    app.state.show_settings_modal = false;
+
+    // 3. Server rail click hit-test alignment matches rendered rows (no 1-row upward offset)
+    app.state.servers = vec![
+        Server { id: "srv_0".into(), name: "Alpha Server".into(), ..Default::default() },
+        Server { id: "srv_1".into(), name: "Beta Server".into(), ..Default::default() },
+        Server { id: "srv_2".into(), name: "Gamma Server".into(), ..Default::default() },
+    ];
+    let backend = TestBackend::new(120, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| ui::render(f, &mut app.state)).unwrap();
+
+    // First server badge "[AS]" is at row y=2 in borderless 9-col rail (DM "@" is at y=0)
+    let srv_rect_0 = app
+        .state
+        .rect_server_items
+        .iter()
+        .find(|(opt, _)| opt.as_deref() == Some("srv_0"))
+        .map(|(_, r)| *r)
+        .expect("srv_0 rect must exist");
+    let srv_rect_1 = app
+        .state
+        .rect_server_items
+        .iter()
+        .find(|(opt, _)| opt.as_deref() == Some("srv_1"))
+        .map(|(_, r)| *r)
+        .expect("srv_1 rect must exist");
+    assert_eq!(srv_rect_0.top(), 2, "srv_0 must align with rendered row 2");
+    assert_eq!(srv_rect_1.top(), 4, "srv_1 must align with rendered row 4");
+
+    // Verify buffer actually drew "[AS]" at srv_rect_0.top() and "[BS]" at srv_rect_1.top()
+    let row_str = |y: u16| -> String {
+        (0..app.state.rect_rail.right())
+            .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+            .collect()
+    };
+    assert!(row_str(srv_rect_0.top()).contains("[AS]"), "Row {} should contain [AS]: {}", srv_rect_0.top(), row_str(srv_rect_0.top()));
+    assert!(row_str(srv_rect_1.top()).contains("[BS]"), "Row {} should contain [BS]: {}", srv_rect_1.top(), row_str(srv_rect_1.top()));
+
+    // Clicking srv_1 selects srv_1 (not srv_0!)
+    app.handle_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 3,
+        row: srv_rect_1.top(),
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    }))
+    .await;
+    assert_eq!(app.state.active_rail, ActiveRail::Server("srv_1".into()));
+
+    // 4. Mention vs normal unread tracking, word boundaries, @online, self-exclusion, and unread DM red badge
+    app.state.current_user = Some(User {
+        id: "u_me".into(),
+        username: "rob".into(),
+        ..Default::default()
+    });
+    app.state.active_channel_id = Some("ch_active".into());
+
+    // Normal message (no mention) -> increments unread_counts only, NOT mention_counts
+    app.handle_event(AppEvent::Gateway(GatewayEvent::MessageReceived(
+        ServerMessage::Message(Message {
+            id: "m1".into(),
+            channel: "ch_other".into(),
+            author: "u_other".into(),
+            content: Some("hello world".into()),
+            ..Default::default()
+        }),
+    )))
+    .await;
+    assert_eq!(app.state.unread_counts.get("ch_other").copied(), Some(1));
+    assert_eq!(app.state.mention_counts.get("ch_other").copied(), None);
+
+    // Substring false positives: @robert and email@rob.com must NOT ping @rob
+    app.handle_event(AppEvent::Gateway(GatewayEvent::MessageReceived(
+        ServerMessage::Message(Message {
+            id: "m2".into(),
+            channel: "ch_other".into(),
+            author: "u_other".into(),
+            content: Some("hi @robert and mail@rob.com".into()),
+            ..Default::default()
+        }),
+    )))
+    .await;
+    assert_eq!(app.state.unread_counts.get("ch_other").copied(), Some(2));
+    assert_eq!(app.state.mention_counts.get("ch_other").copied(), None);
+
+    // Self-sent message containing @everyone / @rob must NOT increment unread or mention_counts
+    app.handle_event(AppEvent::Gateway(GatewayEvent::MessageReceived(
+        ServerMessage::Message(Message {
+            id: "m3".into(),
+            channel: "ch_other".into(),
+            author: "u_me".into(),
+            content: Some("@everyone @rob self ping".into()),
+            ..Default::default()
+        }),
+    )))
+    .await;
+    assert_eq!(app.state.unread_counts.get("ch_other").copied(), Some(2));
+    assert_eq!(app.state.mention_counts.get("ch_other").copied(), None);
+
+    // Word-bounded @rob mention -> increments mention_counts
+    app.handle_event(AppEvent::Gateway(GatewayEvent::MessageReceived(
+        ServerMessage::Message(Message {
+            id: "m4".into(),
+            channel: "ch_other".into(),
+            author: "u_other".into(),
+            content: Some("hey @rob! check this out".into()),
+            ..Default::default()
+        }),
+    )))
+    .await;
+    assert_eq!(app.state.unread_counts.get("ch_other").copied(), Some(3));
+    assert_eq!(app.state.mention_counts.get("ch_other").copied(), Some(1));
+
+    // @online mention -> increments mention_counts
+    app.handle_event(AppEvent::Gateway(GatewayEvent::MessageReceived(
+        ServerMessage::Message(Message {
+            id: "m5".into(),
+            channel: "ch_other".into(),
+            author: "u_other".into(),
+            content: Some("anyone here @online?".into()),
+            ..Default::default()
+        }),
+    )))
+    .await;
+    assert_eq!(app.state.unread_counts.get("ch_other").copied(), Some(4));
+    assert_eq!(app.state.mention_counts.get("ch_other").copied(), Some(2));
+
+    // Unread DirectMessage (no explicit @mention) -> increments BOTH unread_counts and mention_counts
+    app.state.channels.insert(
+        "dm_bob".into(),
+        stoat_tui::api::models::Channel {
+            id: "dm_bob".into(),
+            channel_type: "DirectMessage".into(),
+            ..Default::default()
+        },
+    );
+    app.handle_event(AppEvent::Gateway(GatewayEvent::MessageReceived(
+        ServerMessage::Message(Message {
+            id: "m6".into(),
+            channel: "dm_bob".into(),
+            author: "u_bob".into(),
+            content: Some("yo".into()),
+            ..Default::default()
+        }),
+    )))
+    .await;
+    assert_eq!(app.state.unread_counts.get("dm_bob").copied(), Some(1));
+    assert_eq!(app.state.mention_counts.get("dm_bob").copied(), Some(1));
 }
 
 #[tokio::test]

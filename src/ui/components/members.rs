@@ -67,7 +67,43 @@ impl<'a> Widget for MemberRail<'a> {
             let dm_channel = self.state.active_channel_id.as_ref().and_then(|cid| self.state.channels.get(cid)).cloned();
 
             if let Some(ch) = dm_channel {
-                if ch.channel_type == "Group" {
+                if ch.channel_type == "SavedMessages" {
+                    let acc_id = self.state.account_for_channel(&ch.id);
+                    let tag = self.state.instance_tag_for_account(acc_id).unwrap_or("stoat.chat");
+                    if content_rect.height >= 4 {
+                        crate::ui::write_str(
+                            buf,
+                            content_rect,
+                            start_x,
+                            cur_y,
+                            "SAVED NOTES",
+                            ratatui::style::Style::default().fg(theme.muted).add_modifier(Modifier::BOLD),
+                        );
+                        cur_y += 2;
+                    }
+                    if cur_y < content_rect.bottom() {
+                        crate::ui::write_str(
+                            buf,
+                            content_rect,
+                            start_x,
+                            cur_y,
+                            "📝 Personal notes",
+                            ratatui::style::Style::default().fg(ratatui::style::Color::White).add_modifier(Modifier::BOLD),
+                        );
+                        cur_y += 2;
+                    }
+                    if cur_y < content_rect.bottom() {
+                        crate::ui::write_str(
+                            buf,
+                            content_rect,
+                            start_x,
+                            cur_y,
+                            &format!("Account: {}", tag),
+                            ratatui::style::Style::default().fg(theme.muted),
+                        );
+                    }
+                    return;
+                } else if ch.channel_type == "Group" {
                     if content_rect.height >= 4 {
                         crate::ui::write_str(
                             buf,

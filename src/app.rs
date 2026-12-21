@@ -275,12 +275,26 @@ impl App {
             match client_me.fetch_me(&tok_me).await {
                 Ok(user) => {
                     log_info!("Startup [{}]: Authenticated @{} ({})", acc_me, user.username, user.id);
+                    let uid_saved = user.id.clone();
                     let _ = tx_me
                         .send(AppEvent::AccountScoped {
-                            account_id: acc_me,
+                            account_id: acc_me.clone(),
                             event: Box::new(AppEvent::ApiCurrentUser(user)),
                         })
                         .await;
+                    if let Ok(saved_ch) = client_me.open_saved_notes(&uid_saved).await {
+                        log_info!(
+                            "Startup [{}]: Resolved Saved Notes channel {}",
+                            acc_me,
+                            saved_ch.id
+                        );
+                        let _ = tx_me
+                            .send(AppEvent::AccountScoped {
+                                account_id: acc_me,
+                                event: Box::new(AppEvent::SavedNotesFetched(saved_ch)),
+                            })
+                            .await;
+                    }
                 }
                 Err(e) => {
                     if !api_url_me.ends_with("/api") {
@@ -618,7 +632,10 @@ impl App {
                     .state
                     .dms
                     .iter()
-                    .filter(|d| self.state.account_for_channel(&d.id) != account_id)
+                    .filter(|d| {
+                        self.state.account_for_channel(&d.id) != account_id
+                            || (d.is_saved_messages() && !dms.iter().any(|nd| nd.id == d.id))
+                    })
                     .cloned()
                     .collect();
                 for dm in &dms {
@@ -631,8 +648,21 @@ impl App {
                         }
                     }
                 }
-                existing_other.extend(dms);
+                for dm in dms {
+                    if !existing_other.iter().any(|d| d.id == dm.id) {
+                        existing_other.push(dm);
+                    }
+                }
                 self.state.dms = existing_other;
+                self.state.sort_dms_saved_notes_first();
+            }
+            AppEvent::SavedNotesFetched(ch) => {
+                self.state.channel_accounts.insert(ch.id.clone(), account_id.to_string());
+                if !self.state.dms.iter().any(|d| d.id == ch.id) {
+                    self.state.dms.push(ch.clone());
+                    self.state.sort_dms_saved_notes_first();
+                }
+                self.state.channels.insert(ch.id.clone(), ch);
             }
             AppEvent::ApiSessionExpired => {
                 log_warn!("Handling ApiSessionExpired [{}]: Session expired (preserving token on disk)", account_id);
@@ -1273,6 +1303,7 @@ impl App {
             self.state.selected_server_index = 0;
             self.state.selected_channel_index = 0;
             self.state.unread_counts.clear();
+            self.state.mention_counts.clear();
         }
 
         let acc_id = self
@@ -2682,8 +2713,9 @@ impl App {
                 if mx >= rail.left() && mx < rail.right() && my >= rail.top() && my < rail.bottom() {
                     self.state.focus = Focus::Servers;
 
+                    let pos = ratatui::layout::Position::new(mx, my);
                     for (srv_opt, rect) in &self.state.rect_server_items {
-                        if my >= rect.top() && my <= rect.bottom() {
+                        if rect.contains(pos) {
                             self.switch_to_server(srv_opt.clone()).await;
                             break;
                         }
@@ -2835,13 +2867,14 @@ impl App {
                             if !entry.contains(&ch.id) {
                                 entry.push(ch.id.clone());
                             }
-                        } else if ch.channel_type == "DirectMessage" || ch.channel_type == "Group" {
+                        } else if ch.is_dm_list_channel() {
                             if !self.state.dms.iter().any(|d| d.id == ch.id) {
                                 self.state.dms.push(ch.clone());
                             }
                         }
                         self.state.channels.insert(ch.id.clone(), ch);
                     }
+                    self.state.sort_dms_saved_notes_first();
 
                     // Also populate server_channels from s.channels if any
                     for s in &self.state.servers {
@@ -2995,10 +3028,25 @@ impl App {
                         }
                     }
 
+                    let is_self = self
+                        .state
+                        .current_user_for_account(account_id)
+                        .map(|u| u.id == m.author)
+                        .unwrap_or(false);
+                    let is_dm = self
+                        .state
+                        .channels
+                        .get(&channel_id)
+                        .map(|c| c.channel_type == "DirectMessage")
+                        .unwrap_or(false);
+                    let is_mention = self.state.message_mentions_user(account_id, &m);
                     self.state.upsert_message(&channel_id, m);
 
-                    if !is_active_channel {
-                        *self.state.unread_counts.entry(channel_id).or_insert(0) += 1;
+                    if !is_active_channel && !is_self {
+                        *self.state.unread_counts.entry(channel_id.clone()).or_insert(0) += 1;
+                        if is_mention || is_dm {
+                            *self.state.mention_counts.entry(channel_id).or_insert(0) += 1;
+                        }
                     } else if self.state.chat_scroll_offset == 0 {
                         // Keep at bottom
                     }
@@ -3021,9 +3069,10 @@ impl App {
                     self.state.channel_accounts.insert(ch.id.clone(), account_id.to_string());
                     if let Some(ref sid) = ch.server {
                         self.state.server_channels.entry(sid.clone()).or_default().push(ch.id.clone());
-                    } else if ch.channel_type == "DirectMessage" || ch.channel_type == "Group" {
+                    } else if ch.is_dm_list_channel() {
                         if !self.state.dms.iter().any(|d| d.id == ch.id) {
                             self.state.dms.push(ch.clone());
+                            self.state.sort_dms_saved_notes_first();
                         }
                     }
                     self.state.channels.insert(ch.id.clone(), ch);
@@ -3336,6 +3385,7 @@ impl App {
         self.state.active_channel_id = Some(channel_id.clone());
         self.state.chat_scroll_offset = 0;
         self.state.unread_counts.remove(&channel_id);
+        self.state.mention_counts.remove(&channel_id);
 
         let current_cids = self.state.current_channel_ids();
         if let Some(pos) = current_cids.iter().position(|id| id == &channel_id) {
@@ -4145,6 +4195,7 @@ impl App {
         self.state.channel_accounts.remove(channel_id);
         self.state.messages.remove(channel_id);
         self.state.unread_counts.remove(channel_id);
+        self.state.mention_counts.remove(channel_id);
         self.state.voice_channel_participants.remove(channel_id);
         if self.state.active_channel_id.as_deref() == Some(channel_id) {
             self.state.active_channel_id = self.state.dms.first().map(|d| d.id.clone());
@@ -4557,6 +4608,14 @@ impl App {
                 let _ = self.state.config.save();
             }
             3 => {
+                self.state.config.transparent_bg = !self.state.config.transparent_bg;
+                self.state.theme = crate::ui::theme::Theme::from_config_with_transparency(
+                    &self.state.config.theme,
+                    self.state.config.transparent_bg,
+                );
+                let _ = self.state.config.save();
+            }
+            4 => {
                 let len = crate::config::ACCENT_PRESETS.len() as i32;
                 if len > 0 {
                     let cur = self.state.current_accent_preset_index() as i32;
@@ -4622,7 +4681,7 @@ impl App {
         }
 
         match idx - PROFILE_ITEM_COUNT {
-            0 | 2 | 3 => self.adjust_setting(idx, 1),
+            0 | 2 | 3 | 4 => self.adjust_setting(idx, 1),
             1 => {
                 let next = if self.state.left_sidebar_width >= 52 {
                     16
@@ -4633,7 +4692,7 @@ impl App {
                 self.state.config.left_sidebar_width = next;
                 let _ = self.state.config.save();
             }
-            4 => {
+            5 => {
                 self.state.show_settings_modal = false;
                 self.state.show_login_modal = true;
                 self.state.login_field_index = 0;
@@ -4646,11 +4705,11 @@ impl App {
                 self.state.login_token_input.clear();
                 let _ = self.state.config.save();
             }
-            5 => {
+            6 => {
                 self.logout_current_session();
             }
-            n if n >= 6 => {
-                let acc_idx = n - 6;
+            n if n >= 7 => {
+                let acc_idx = n - 7;
                 if let Some(acc) = self.state.config.accounts.get(acc_idx).cloned() {
                     self.remove_account_by_id(&acc.id);
                 }

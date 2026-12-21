@@ -122,6 +122,9 @@ pub struct Config {
     pub compact_mode: bool,
 
     #[serde(default)]
+    pub transparent_bg: bool,
+
+    #[serde(default)]
     pub theme: ThemeConfig,
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -221,6 +224,7 @@ impl Default for Config {
             left_sidebar_width: default_sidebar_width(),
             call_sounds_enabled: true,
             compact_mode: false,
+            transparent_bg: false,
             theme: ThemeConfig::default(),
             accounts: Vec::new(),
             explicit_token_cleared: false,
@@ -230,7 +234,14 @@ impl Default for Config {
 }
 
 pub fn parse_hex_color(hex: &str) -> Color {
-    let hex = hex.trim_start_matches('#');
+    let trimmed = hex.trim();
+    if trimmed.eq_ignore_ascii_case("transparent")
+        || trimmed.eq_ignore_ascii_case("reset")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Color::Reset;
+    }
+    let hex = trimmed.trim_start_matches('#');
     if hex.len() == 6 {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&hex[0..2], 16),

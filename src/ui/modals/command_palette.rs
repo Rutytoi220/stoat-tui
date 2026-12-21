@@ -31,7 +31,7 @@ impl<'a> Widget for CommandPaletteModal<'a> {
             for x in area.left()..area.right() {
                 buf[(x, y)]
                     .set_char(' ')
-                    .set_bg(theme.sidebar_bg);
+                    .set_bg(theme.modal_bg);
             }
         }
 
@@ -129,7 +129,7 @@ impl<'a> Widget for CommandPaletteModal<'a> {
             let row_bg = if is_selected {
                 theme.item_selected_bg
             } else {
-                theme.sidebar_bg
+                theme.modal_bg
             };
 
             // Highlight full line

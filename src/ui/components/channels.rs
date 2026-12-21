@@ -39,9 +39,14 @@ impl<'a> ChannelsSidebar<'a> {
                     } else {
                         None
                     };
+                    let prefix = if dm.is_saved_messages() {
+                        "📝".to_string()
+                    } else {
+                        "@".to_string()
+                    };
                     items.push(SidebarItem::Channel {
                         id: dm.id.clone(),
-                        prefix: "@".to_string(),
+                        prefix,
                         name,
                         instance_tag,
                         is_voice: false,
@@ -213,6 +218,7 @@ impl<'a> Widget for ChannelsSidebar<'a> {
                     let is_active = self.state.active_channel_id.as_deref() == Some(&id);
                     let is_selected = is_focused && self.state.selected_channel_index == channel_index;
                     let unread = self.state.unread_counts.get(&id).copied().unwrap_or(0);
+                    let mentions = self.state.mention_counts.get(&id).copied().unwrap_or(0);
 
                     let item_style = if is_active {
                         Style::default().fg(Color::White).bg(theme.item_selected_bg).add_modifier(Modifier::BOLD)
@@ -300,18 +306,30 @@ impl<'a> Widget for ChannelsSidebar<'a> {
                         }
                     }
 
-                    // Render unread badge if any and wide enough
-                    if unread > 0 && content_width >= 12 {
-                        let badge = format!(" {} ", unread);
-                        let badge_x = content_rect.right().saturating_sub(badge.chars().count() as u16 + 1);
-                        crate::ui::write_str(
-                            buf,
-                            content_rect,
-                            badge_x,
-                            cur_y,
-                            &badge,
-                            Style::default().fg(Color::White).bg(theme.unread_badge).add_modifier(Modifier::BOLD),
-                        );
+                    // Red ping badge ONLY for @mentions/pings; subtle white dot for normal unread
+                    if content_width >= 12 {
+                        if mentions > 0 {
+                            let badge = format!(" {} ", mentions);
+                            let badge_x = content_rect.right().saturating_sub(badge.chars().count() as u16 + 1);
+                            crate::ui::write_str(
+                                buf,
+                                content_rect,
+                                badge_x,
+                                cur_y,
+                                &badge,
+                                Style::default().fg(Color::White).bg(theme.unread_badge).add_modifier(Modifier::BOLD),
+                            );
+                        } else if unread > 0 {
+                            let dot_x = content_rect.right().saturating_sub(2);
+                            crate::ui::put_cell(
+                                buf,
+                                content_rect,
+                                dot_x,
+                                cur_y,
+                                '•',
+                                Style::default().fg(Color::Rgb(190, 195, 205)),
+                            );
+                        }
                     }
 
                     channel_index += 1;

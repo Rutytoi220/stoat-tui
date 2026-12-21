@@ -223,6 +223,7 @@ pub struct AppState {
     pub user_profiles: HashMap<String, crate::api::models::UserProfile>,
     pub messages: HashMap<String, Vec<Message>>,
     pub unread_counts: HashMap<String, usize>,
+    pub mention_counts: HashMap<String, usize>,
 
     // Voice & Video Call Subsystem
     pub active_call: Option<ActiveCallState>,
@@ -270,7 +271,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(mut config: Config) -> Self {
         config.migrate_legacy_account();
-        let theme = Theme::from_config(&config.theme);
+        let theme = Theme::from_config_with_transparency(&config.theme, config.transparent_bg);
         let has_token = !config.accounts.is_empty()
             || config.token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
         let show_login = !has_token;
@@ -400,6 +401,7 @@ impl AppState {
             user_profiles: HashMap::new(),
             messages: HashMap::new(),
             unread_counts: HashMap::new(),
+            mention_counts: HashMap::new(),
             active_call: None,
             call_fullscreen: false,
             voice_channel_participants: HashMap::new(),
@@ -444,6 +446,63 @@ impl AppState {
 
     pub fn set_status(&mut self, text: impl Into<String>) {
         self.status_message = Some((text.into(), Utc::now()));
+    }
+
+    /// Keeps `SavedMessages` ("Saved Notes") channels pinned at the top of `self.dms`
+    /// while preserving the relative order of all other DMs/Groups.
+    pub fn sort_dms_saved_notes_first(&mut self) {
+        self.dms.sort_by_key(|ch| !ch.is_saved_messages());
+    }
+
+    /// Returns `true` if `msg` directly @mentions the authenticated user on `account_id`
+    /// (via `msg.mentions`, `<@id>`, role mentions, or word-bounded `@username`, `@everyone`, `@here`, `@online`).
+    pub fn message_mentions_user(&self, account_id: &str, msg: &Message) -> bool {
+        let Some(me) = self.current_user_for_account(account_id) else {
+            return false;
+        };
+        if msg.author == me.id {
+            return false;
+        }
+        if let Some(ref mentions) = msg.mentions {
+            if mentions.iter().any(|id| id == &me.id) {
+                return true;
+            }
+        }
+        let user_roles: &[String] = self
+            .channels
+            .get(&msg.channel)
+            .and_then(|c| c.server.as_deref())
+            .and_then(|sid| self.members.get(sid))
+            .and_then(|members| members.iter().find(|m| m.id.user == me.id))
+            .and_then(|m| m.roles.as_deref())
+            .unwrap_or(&[]);
+        if !user_roles.is_empty() {
+            if let Some(ref mentions) = msg.mentions {
+                if mentions.iter().any(|id| user_roles.contains(id)) {
+                    return true;
+                }
+            }
+        }
+        if let Some(ref content) = msg.content {
+            if content.contains(&format!("<@{}>", me.id)) {
+                return true;
+            }
+            for role_id in user_roles {
+                if content.contains(&format!("<@&{}>", role_id)) {
+                    return true;
+                }
+            }
+            let lower = content.to_ascii_lowercase();
+            let uname_needle = format!("@{}", me.username.to_ascii_lowercase());
+            if contains_mention_token(&lower, &uname_needle)
+                || contains_mention_token(&lower, "@everyone")
+                || contains_mention_token(&lower, "@here")
+                || contains_mention_token(&lower, "@online")
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn resolve_call_participant_name(&self, user_id: &str) -> String {
@@ -883,6 +942,7 @@ impl AppState {
         self.members.retain(|sid, _| sid != "srv_stoat" && sid != "srv_rust");
         self.dms.retain(|ch| ch.id != "dm_alice" && ch.id != "dm_bob");
         self.unread_counts.retain(|cid, _| !cid.starts_with("ch_stoat_") && !cid.starts_with("ch_rust_"));
+        self.mention_counts.retain(|cid, _| !cid.starts_with("ch_stoat_") && !cid.starts_with("ch_rust_"));
         self.users.retain(|uid, _| uid != "user_me" && uid != "user_alice" && uid != "user_bob" && uid != "user_charlie" && uid != "user_dana" && uid != "user_eve");
         if let Some(ref sid) = self.active_server_id {
             if sid == "srv_stoat" || sid == "srv_rust" {
@@ -979,8 +1039,9 @@ impl AppState {
         if self.channels.contains_key(&channel_id) {
             self.active_channel_id = Some(channel_id.clone());
             self.chat_scroll_offset = 0;
-            // Clear unread badge for this channel
+            // Clear unread and mention badges for this channel
             self.unread_counts.remove(&channel_id);
+            self.mention_counts.remove(&channel_id);
         }
     }
 
@@ -1070,13 +1131,33 @@ impl AppState {
 
         let mut items = Vec::new();
 
-        // 1. Direct Messages
+        // 1. Direct Messages & Saved Notes
         for dm in &self.dms {
-            let title = dm.display_name(&self.users, self.current_user.as_ref().map(|u| u.id.as_str()));
+            let acc_id = self.account_for_channel(&dm.id);
+            let cur_uid = self.current_user_for_account(acc_id).map(|u| u.id.as_str());
+            let inst_tag = self.instance_tag_for_account(acc_id);
+            let title = dm.display_name(&self.users, cur_uid);
+            let (display_title, subtitle) = if dm.is_saved_messages() {
+                let t = match inst_tag {
+                    Some(tag) => format!("📝 {} ({})", title, tag),
+                    None => format!("📝 {}", title),
+                };
+                let sub = match inst_tag {
+                    Some(tag) => format!("Saved Notes ({})", tag),
+                    None => "Saved Notes".to_string(),
+                };
+                (t, sub)
+            } else {
+                let t = match inst_tag {
+                    Some(tag) => format!("@ {} ({})", title, tag),
+                    None => format!("@ {}", title),
+                };
+                (t, "Direct Message".to_string())
+            };
             items.push(PaletteItem {
                 id: dm.id.clone(),
-                title: format!("@ {}", title),
-                subtitle: "Direct Message".to_string(),
+                title: display_title,
+                subtitle,
                 item_type: PaletteItemType::DirectMessage,
                 server_id: None,
             });
@@ -1138,6 +1219,7 @@ impl AppState {
         self.members.clear();
         self.messages.clear();
         self.unread_counts.clear();
+        self.mention_counts.clear();
 
         // Current user
         self.current_user = Some(User {
@@ -1517,4 +1599,34 @@ impl AppState {
             let _ = self.resolve_user_in_account(&eff_acc, user_id);
         }
     }
+}
+
+fn is_mention_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn contains_mention_token(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.len() <= 1 {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(needle_lower) {
+        let idx = start + rel;
+        let end = idx + needle_lower.len();
+        let before_ok = haystack_lower[..idx]
+            .chars()
+            .next_back()
+            .map(|c| !is_mention_word_char(c))
+            .unwrap_or(true);
+        let after_ok = haystack_lower[end..]
+            .chars()
+            .next()
+            .map(|c| !is_mention_word_char(c))
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }

@@ -26,7 +26,7 @@ impl<'a> Widget for CreateGroupModal<'a> {
         Clear.render(area, buf);
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
-                buf[(x, y)].set_char(' ').set_bg(theme.sidebar_bg);
+                buf[(x, y)].set_char(' ').set_bg(theme.modal_bg);
             }
         }
 
@@ -267,7 +267,7 @@ impl<'a> Widget for CreateGroupModal<'a> {
             let row_bg = if is_cursor {
                 Color::Rgb(46, 50, 66)
             } else {
-                theme.sidebar_bg
+                theme.modal_bg
             };
             for rx in inner.left()..inner.right() {
                 buf[(rx, cur_y)].set_bg(row_bg);

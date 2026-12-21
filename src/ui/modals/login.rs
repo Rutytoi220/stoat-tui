@@ -31,7 +31,7 @@ impl<'a> Widget for LoginModal<'a> {
             for x in area.left()..area.right() {
                 buf[(x, y)]
                     .set_char(' ')
-                    .set_bg(theme.sidebar_bg);
+                    .set_bg(theme.modal_bg);
             }
         }
 

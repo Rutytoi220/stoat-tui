@@ -54,6 +54,8 @@ impl<'a> Widget for ContentHeader<'a> {
             let inst_tag = self.state.instance_tag_for_account(&acc_id).map(str::to_string);
             let pfx = if ch.channel_type == "VoiceChannel" {
                 if is_compact { "🔊" } else { "🔊 " }
+            } else if ch.channel_type == "SavedMessages" {
+                if is_compact { "📝" } else { "📝 " }
             } else if ch.channel_type == "DirectMessage" {
                 if is_compact { "@" } else { "@ " }
             } else if is_compact {

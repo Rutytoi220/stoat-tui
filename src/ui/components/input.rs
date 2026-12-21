@@ -35,7 +35,11 @@ impl<'a> Widget for MessageInput<'a> {
             format!("Message #{}... (Enter to send)", ch_name)
         };
 
-        let surface_bg = Color::Rgb(32, 34, 37);
+        let surface_bg = if theme.bg == Color::Reset {
+            Color::Reset
+        } else {
+            Color::Rgb(32, 34, 37)
+        };
         let border_style = if is_focused {
             ratatui::style::Style::default().fg(theme.accent)
         } else {

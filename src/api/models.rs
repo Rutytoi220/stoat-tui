@@ -377,13 +377,29 @@ pub struct Channel {
     #[serde(default)]
     pub recipients: Option<Vec<String>>,
     #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
     pub owner: Option<String>,
     #[serde(default)]
     pub last_message_id: Option<String>,
 }
 
 impl Channel {
+    pub fn is_saved_messages(&self) -> bool {
+        self.channel_type == "SavedMessages"
+    }
+
+    pub fn is_dm_list_channel(&self) -> bool {
+        matches!(
+            self.channel_type.as_str(),
+            "DirectMessage" | "Group" | "SavedMessages"
+        )
+    }
+
     pub fn display_name(&self, users: &HashMap<String, User>, current_user_id: Option<&str>) -> String {
+        if self.channel_type == "SavedMessages" {
+            return "Saved Notes".to_string();
+        }
         if let Some(ref name) = self.name {
             if !name.trim().is_empty() {
                 return name.clone();
@@ -487,6 +503,8 @@ pub struct Message {
     pub edited: Option<String>,
     #[serde(default)]
     pub replies: Option<Vec<String>>,
+    #[serde(default)]
+    pub mentions: Option<Vec<String>>,
     #[serde(default)]
     pub reactions: Option<HashMap<String, Vec<String>>>,
     #[serde(default)]
