@@ -1930,6 +1930,8 @@ async fn test_nav_cache_hydration_and_tiny_pane_switching() {
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE))).await;
     assert_eq!(app.state.focus, Focus::Chat);
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE))).await;
+    assert_eq!(app.state.focus, Focus::Members);
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE))).await;
     assert_eq!(app.state.focus, Focus::Input);
     // In Input, '1' types into input buffer rather than switching pane
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE))).await;
@@ -4444,6 +4446,90 @@ async fn test_server_rail_click_alignment_transparent_bg_and_mention_badges() {
     .await;
     assert_eq!(app.state.unread_counts.get("dm_bob").copied(), Some(1));
     assert_eq!(app.state.mention_counts.get("dm_bob").copied(), Some(1));
+}
+
+#[tokio::test]
+async fn test_concord_keyboard_navigation_leader_and_input_isolation() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Channel, Server};
+    use stoat_tui::event::AppEvent;
+    use stoat_tui::state::{Focus, PaletteItemType};
+    use stoat_tui::ui;
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let (mut cfg, _guard) = isolated_config(Some("tok_concord"));
+    cfg.transparent_bg = true;
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+    app.state.show_login_modal = false;
+    app.state.show_member_rail = false;
+    app.state.focus = Focus::Chat;
+
+    app.state.servers = vec![
+        Server { id: "s1".into(), name: "Alpha".into(), ..Default::default() },
+        Server { id: "s2".into(), name: "Beta".into(), ..Default::default() },
+    ];
+    app.state.channels.insert(
+        "c1".into(),
+        Channel { id: "c1".into(), channel_type: "TextChannel".into(), name: Some("general".into()), server: Some("s1".into()), ..Default::default() },
+    );
+    app.state.server_channels.insert("s1".into(), vec!["c1".into()]);
+
+    // 1. Direct pane focus 1-4 (4 reveals collapsed member rail first)
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE))).await;
+    assert_eq!(app.state.focus, Focus::Servers);
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE))).await;
+    assert_eq!(app.state.focus, Focus::Channels);
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE))).await;
+    assert_eq!(app.state.focus, Focus::Chat);
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE))).await;
+    assert!(app.state.show_member_rail);
+    assert_eq!(app.state.focus, Focus::Members);
+
+    // 2. h/l horizontal pane movement
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE))).await;
+    assert_eq!(app.state.focus, Focus::Servers);
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE))).await;
+    assert_eq!(app.state.focus, Focus::Members);
+
+    // 3. Space opens opaque leader popup; Esc cancels cleanly
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))).await;
+    assert!(app.state.leader_active);
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| ui::render(f, &mut app.state)).unwrap();
+    let popup_cell = &term.backend().buffer()[(50, 24)];
+    assert_ne!(popup_cell.bg, Color::Reset, "Leader popup must stay opaque when transparent_bg=true");
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))).await;
+    assert!(!app.state.leader_active);
+
+    // 4. Space Space opens fuzzy switcher; '*' prefix filters servers only
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))).await;
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))).await;
+    assert!(app.state.show_command_palette);
+    app.state.command_palette_query = "*".into();
+    let filtered = app.state.get_palette_items();
+    assert_eq!(filtered.len(), 2);
+    assert!(filtered.iter().all(|it| it.item_type == PaletteItemType::Server));
+    app.state.show_command_palette = false;
+
+    // 5. Space 4 toggles members rail
+    assert!(app.state.show_member_rail);
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))).await;
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE))).await;
+    assert!(!app.state.show_member_rail);
+
+    // 6. 'i' jumps to Focus::Input; typing 1234jki<Space> inserts text and never triggers nav/leader
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE))).await;
+    assert_eq!(app.state.focus, Focus::Input);
+    for ch in ['1', '2', '3', '4', 'j', 'k', 'i', ' '] {
+        app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))).await;
+    }
+    assert_eq!(app.state.input_buffer, "1234jki ");
+    assert_eq!(app.state.focus, Focus::Input);
+    assert!(!app.state.leader_active);
 }
 
 #[tokio::test]

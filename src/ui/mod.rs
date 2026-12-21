@@ -17,6 +17,7 @@ use modals::command_palette::CommandPaletteModal;
 use modals::confirm_delete::ConfirmDeleteModal;
 use modals::create_group::CreateGroupModal;
 use modals::friends::FriendsModal;
+use modals::leader::LeaderHintModal;
 use modals::login::LoginModal;
 use modals::screen_picker::ScreenPickerModal;
 use modals::settings::SettingsModal;
@@ -224,6 +225,20 @@ fn render_modals(f: &mut Frame, state: &mut AppState, size: Rect) {
         };
         if modal_rect.width > 0 && modal_rect.height > 0 {
             f.render_widget(ConfirmDeleteModal::new(state), modal_rect);
+        }
+    }
+
+    if state.leader_active && size.width >= 16 && size.height >= 8 {
+        let modal_w = 42.min(size.width.saturating_sub(4));
+        let modal_h = 9.min(size.height.saturating_sub(3));
+        let modal_rect = Rect {
+            x: size.width.saturating_sub(modal_w) / 2,
+            y: size.height.saturating_sub(modal_h + 2),
+            width: modal_w,
+            height: modal_h,
+        };
+        if modal_rect.width > 0 && modal_rect.height > 0 {
+            f.render_widget(LeaderHintModal::new(state), modal_rect);
         }
     }
 }
@@ -473,13 +488,15 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
     let status_bar_area = root_chunks[1];
 
     // 2. Horizontal Split: Left Rail + Channel Sidebar + Center Chat/Input + Member Rail
-    let rail_width: u16 = 7;
+    let rail_width: u16 = if state.show_servers_rail { 7 } else { 0 };
     let member_width: u16 = if show_members {
         if is_medium { 16 } else { 22 }
     } else {
         0
     };
-    let sidebar_width: u16 = if is_medium {
+    let sidebar_width: u16 = if !state.show_channels_rail {
+        0
+    } else if is_medium {
         // Cap sidebar width to <= width / 3 and keep center >= 60% of workspace width
         let max_non_center = (workspace_area.width * 2 / 5).saturating_sub(rail_width + member_width);
         state

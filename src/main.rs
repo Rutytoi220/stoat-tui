@@ -287,6 +287,10 @@ async fn main() -> Result<()> {
             }
         }
         if !app.state.should_quit {
+            if app.state.needs_full_redraw {
+                app.state.needs_full_redraw = false;
+                let _ = terminal.clear();
+            }
             terminal.draw(|f| ui::render(f, &mut app.state))?;
         }
     }

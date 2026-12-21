@@ -181,6 +181,14 @@ pub struct AppState {
     pub group_status: Option<String>,
     pub pending_delete_channel: Option<(String, String, String, String)>, // (account_id, channel_id, name, action_verb)
 
+    // Concord-style keyboard navigation & layout toggles
+    pub leader_active: bool,
+    pub leader_voice_mode: bool,
+    pub pending_g: bool,
+    pub show_servers_rail: bool,
+    pub show_channels_rail: bool,
+    pub needs_full_redraw: bool,
+
     pub show_login_modal: bool,
     pub is_demo_mode: bool,
     pub login_tab: LoginTab,
@@ -353,6 +361,12 @@ impl AppState {
             group_selected_users: HashSet::new(),
             group_status: None,
             pending_delete_channel: None,
+            leader_active: false,
+            leader_voice_mode: false,
+            pending_g: false,
+            show_servers_rail: true,
+            show_channels_rail: true,
+            needs_full_redraw: false,
 
             show_login_modal: show_login,
             is_demo_mode: false,
@@ -1124,43 +1138,50 @@ impl AppState {
         msg
     }
 
-    // Palette searching
+    // Palette searching (prefixing query with '*' filters servers only)
     pub fn get_palette_items(&self) -> Vec<PaletteItem> {
         let matcher = SkimMatcherV2::default();
-        let query = self.command_palette_query.trim().to_lowercase();
+        let raw_query = self.command_palette_query.trim();
+        let (servers_only, query) = if let Some(rest) = raw_query.strip_prefix('*') {
+            (true, rest.trim().to_lowercase())
+        } else {
+            (false, raw_query.to_lowercase())
+        };
 
         let mut items = Vec::new();
 
-        // 1. Direct Messages & Saved Notes
-        for dm in &self.dms {
-            let acc_id = self.account_for_channel(&dm.id);
-            let cur_uid = self.current_user_for_account(acc_id).map(|u| u.id.as_str());
-            let inst_tag = self.instance_tag_for_account(acc_id);
-            let title = dm.display_name(&self.users, cur_uid);
-            let (display_title, subtitle) = if dm.is_saved_messages() {
-                let t = match inst_tag {
-                    Some(tag) => format!("📝 {} ({})", title, tag),
-                    None => format!("📝 {}", title),
+        // 1. Direct Messages & Saved Notes (skipped in '*'-prefixed server mode)
+        if !servers_only {
+            for dm in &self.dms {
+                let acc_id = self.account_for_channel(&dm.id);
+                let cur_uid = self.current_user_for_account(acc_id).map(|u| u.id.as_str());
+                let inst_tag = self.instance_tag_for_account(acc_id);
+                let title = dm.display_name(&self.users, cur_uid);
+                let (display_title, subtitle) = if dm.is_saved_messages() {
+                    let t = match inst_tag {
+                        Some(tag) => format!("📝 {} ({})", title, tag),
+                        None => format!("📝 {}", title),
+                    };
+                    let sub = match inst_tag {
+                        Some(tag) => format!("Saved Notes ({})", tag),
+                        None => "Saved Notes".to_string(),
+                    };
+                    (t, sub)
+                } else {
+                    let t = match inst_tag {
+                        Some(tag) => format!("@ {} ({})", title, tag),
+                        None => format!("@ {}", title),
+                    };
+                    (t, "Direct Message".to_string())
                 };
-                let sub = match inst_tag {
-                    Some(tag) => format!("Saved Notes ({})", tag),
-                    None => "Saved Notes".to_string(),
-                };
-                (t, sub)
-            } else {
-                let t = match inst_tag {
-                    Some(tag) => format!("@ {} ({})", title, tag),
-                    None => format!("@ {}", title),
-                };
-                (t, "Direct Message".to_string())
-            };
-            items.push(PaletteItem {
-                id: dm.id.clone(),
-                title: display_title,
-                subtitle,
-                item_type: PaletteItemType::DirectMessage,
-                server_id: None,
-            });
+                items.push(PaletteItem {
+                    id: dm.id.clone(),
+                    title: display_title,
+                    subtitle,
+                    item_type: PaletteItemType::DirectMessage,
+                    server_id: None,
+                });
+            }
         }
 
         // 2. Servers
@@ -1173,19 +1194,21 @@ impl AppState {
                 server_id: Some(server.id.clone()),
             });
 
-            // 3. Channels in servers
-            if let Some(ch_ids) = self.server_channels.get(&server.id) {
-                for cid in ch_ids {
-                    if let Some(ch) = self.channels.get(cid) {
-                        let name = ch.name.as_deref().unwrap_or("channel");
-                        let prefix = if ch.channel_type == "VoiceChannel" { "🔊" } else { "#" };
-                        items.push(PaletteItem {
-                            id: ch.id.clone(),
-                            title: format!("{} {}", prefix, name),
-                            subtitle: format!("in {}", server.name),
-                            item_type: PaletteItemType::Channel,
-                            server_id: Some(server.id.clone()),
-                        });
+            // 3. Channels in servers (skipped in '*'-prefixed server mode)
+            if !servers_only {
+                if let Some(ch_ids) = self.server_channels.get(&server.id) {
+                    for cid in ch_ids {
+                        if let Some(ch) = self.channels.get(cid) {
+                            let name = ch.name.as_deref().unwrap_or("channel");
+                            let prefix = if ch.channel_type == "VoiceChannel" { "🔊" } else { "#" };
+                            items.push(PaletteItem {
+                                id: ch.id.clone(),
+                                title: format!("{} {}", prefix, name),
+                                subtitle: format!("in {}", server.name),
+                                item_type: PaletteItemType::Channel,
+                                server_id: Some(server.id.clone()),
+                            });
+                        }
                     }
                 }
             }

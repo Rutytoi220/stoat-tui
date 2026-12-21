@@ -2174,7 +2174,159 @@ impl App {
             return;
         }
 
-        // Unfocused Call Shortcuts (c, s, m, d, f) when not typing in Input bar
+        // 1e. If Leader Key popup (Space) is active (outside Input and modals)
+        if self.state.leader_active && self.state.focus != Focus::Input {
+            let voice_mode = self.state.leader_voice_mode;
+            self.state.pending_g = false;
+            match key.code {
+                KeyCode::Esc => {
+                    self.state.leader_active = false;
+                    self.state.leader_voice_mode = false;
+                }
+                _ if voice_mode => {
+                    self.state.leader_active = false;
+                    self.state.leader_voice_mode = false;
+                    match key.code {
+                        KeyCode::Char('c') | KeyCode::Char('C') => {
+                            self.toggle_call().await;
+                        }
+                        KeyCode::Char('m') | KeyCode::Char('M') => {
+                            if let Some(ref mut call) = self.state.active_call {
+                                let muted = call.toggle_mute();
+                                crate::voice::sounds::play_mute_sound(muted);
+                                self.state.set_status(if muted { "Microphone muted" } else { "Microphone unmuted" });
+                            }
+                        }
+                        KeyCode::Char('d') | KeyCode::Char('D') => {
+                            if let Some(ref mut call) = self.state.active_call {
+                                let deafened = call.toggle_deafen();
+                                crate::voice::sounds::play_deafen_sound(deafened);
+                                self.state.set_status(if deafened { "Audio deafened (mic muted)" } else { "Audio undeafened" });
+                            }
+                        }
+                        KeyCode::Char('s') | KeyCode::Char('S') => {
+                            if let Some(ref mut call) = self.state.active_call {
+                                let active = call.toggle_screen_share();
+                                self.state.set_status(if active { "Screen sharing started" } else { "Screen sharing stopped" });
+                            }
+                        }
+                        KeyCode::Char('v') | KeyCode::Char('V') => {
+                            if self.state.active_call.is_some() {
+                                self.toggle_camera();
+                            }
+                        }
+                        KeyCode::Char('f') | KeyCode::Char('F') => {
+                            if self.state.active_call.is_some() {
+                                self.state.call_fullscreen = !self.state.call_fullscreen;
+                                self.state.set_status(if self.state.call_fullscreen { "Call fullscreen enabled" } else { "Call fullscreen disabled" });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                KeyCode::Char(' ') => {
+                    self.state.leader_active = false;
+                    self.state.leader_voice_mode = false;
+                    self.state.show_command_palette = true;
+                    self.state.command_palette_query.clear();
+                    self.state.command_palette_selected = 0;
+                }
+                KeyCode::Char('1') => {
+                    self.state.leader_active = false;
+                    self.state.show_servers_rail = !self.state.show_servers_rail;
+                    if !self.state.show_servers_rail && self.state.focus == Focus::Servers {
+                        self.state.focus = Focus::Chat;
+                    }
+                }
+                KeyCode::Char('2') => {
+                    self.state.leader_active = false;
+                    self.state.show_channels_rail = !self.state.show_channels_rail;
+                    if !self.state.show_channels_rail && self.state.focus == Focus::Channels {
+                        self.state.focus = Focus::Chat;
+                    }
+                }
+                KeyCode::Char('4') => {
+                    self.state.leader_active = false;
+                    self.state.show_member_rail = !self.state.show_member_rail;
+                    self.state.member_rail_explicitly_toggled = true;
+                    if !self.state.show_member_rail && self.state.focus == Focus::Members {
+                        self.state.focus = Focus::Chat;
+                    }
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') => {
+                    self.state.leader_voice_mode = true;
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.state.leader_active = false;
+                    self.state.needs_full_redraw = true;
+                    self.state.set_status("Forced redraw");
+                }
+                _ => {
+                    self.state.leader_active = false;
+                    self.state.leader_voice_mode = false;
+                }
+            }
+            return;
+        }
+
+        // Open Leader Key Popup on bare Space (outside Input and modals)
+        if self.state.focus != Focus::Input
+            && key.modifiers == KeyModifiers::NONE
+            && key.code == KeyCode::Char(' ')
+        {
+            self.state.pending_g = false;
+            self.state.leader_active = true;
+            self.state.leader_voice_mode = false;
+            return;
+        }
+
+        // 'gg' chord to jump to top of current pane (outside Input)
+        if self.state.focus != Focus::Input
+            && key.modifiers == KeyModifiers::NONE
+            && key.code == KeyCode::Char('g')
+        {
+            if self.state.pending_g {
+                self.state.pending_g = false;
+                match self.state.focus {
+                    Focus::Servers => self.state.selected_server_index = 0,
+                    Focus::Channels => self.state.selected_channel_index = 0,
+                    Focus::Members => self.state.selected_member_index = 0,
+                    Focus::Chat => self.state.chat_scroll_offset = 10000,
+                    Focus::Input => {}
+                }
+            } else {
+                self.state.pending_g = true;
+            }
+            return;
+        } else if self.state.pending_g {
+            self.state.pending_g = false;
+        }
+
+        // '/' quick filter / fuzzy switcher (pre-fills '*' for servers when focused on Servers rail)
+        if self.state.focus != Focus::Input
+            && key.modifiers == KeyModifiers::NONE
+            && key.code == KeyCode::Char('/')
+        {
+            self.state.show_command_palette = true;
+            self.state.command_palette_query = if self.state.focus == Focus::Servers {
+                "*".to_string()
+            } else {
+                String::new()
+            };
+            self.state.command_palette_selected = 0;
+            return;
+        }
+
+        // 'i' jumps straight into Input composer from any non-Input pane
+        if self.state.focus != Focus::Input
+            && key.modifiers == KeyModifiers::NONE
+            && key.code == KeyCode::Char('i')
+        {
+            self.state.focus = Focus::Input;
+            return;
+        }
+
+        // Unfocused Call Shortcuts (c, s, m, d, f, v) when not typing in Input bar
         if self.state.focus != Focus::Input {
             match key.code {
                 KeyCode::Char('c') => {
@@ -2285,12 +2437,75 @@ impl App {
             return;
         }
 
-        // Command Palette
+        // Command Palette (Ctrl+p outside list/chat opens switcher; in lists/chat Ctrl+p/Ctrl+n scroll)
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
+            if matches!(self.state.focus, Focus::Servers | Focus::Channels | Focus::Chat | Focus::Members) {
+                match self.state.focus {
+                    Focus::Servers => self.state.selected_server_index = self.state.selected_server_index.saturating_sub(1),
+                    Focus::Channels => self.state.selected_channel_index = self.state.selected_channel_index.saturating_sub(1),
+                    Focus::Members => self.state.selected_member_index = self.state.selected_member_index.saturating_sub(1),
+                    Focus::Chat => self.state.chat_scroll_offset += 2,
+                    Focus::Input => {}
+                }
+                return;
+            }
             self.state.show_command_palette = true;
             self.state.command_palette_query.clear();
             self.state.command_palette_selected = 0;
             return;
+        }
+
+        // Ctrl+n moves down in lists or scrolls chat; Ctrl+d / Ctrl+u half-page scroll
+        if key.modifiers.contains(KeyModifiers::CONTROL) && self.state.focus != Focus::Input {
+            match key.code {
+                KeyCode::Char('n') => {
+                    match self.state.focus {
+                        Focus::Servers => {
+                            if self.state.selected_server_index < self.state.servers.len() {
+                                self.state.selected_server_index += 1;
+                            }
+                        }
+                        Focus::Channels => {
+                            let count = self.state.rect_channel_items.len();
+                            if self.state.selected_channel_index + 1 < count {
+                                self.state.selected_channel_index += 1;
+                            }
+                        }
+                        Focus::Members => self.state.selected_member_index += 1,
+                        Focus::Chat => self.state.chat_scroll_offset = self.state.chat_scroll_offset.saturating_sub(2),
+                        Focus::Input => {}
+                    }
+                    return;
+                }
+                KeyCode::Char('d') => {
+                    match self.state.focus {
+                        Focus::Servers => {
+                            self.state.selected_server_index =
+                                (self.state.selected_server_index + 5).min(self.state.servers.len());
+                        }
+                        Focus::Channels => {
+                            let max_idx = self.state.rect_channel_items.len().saturating_sub(1);
+                            self.state.selected_channel_index =
+                                (self.state.selected_channel_index + 5).min(max_idx);
+                        }
+                        Focus::Members => self.state.selected_member_index += 5,
+                        Focus::Chat => self.state.chat_scroll_offset = self.state.chat_scroll_offset.saturating_sub(10),
+                        Focus::Input => {}
+                    }
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    match self.state.focus {
+                        Focus::Servers => self.state.selected_server_index = self.state.selected_server_index.saturating_sub(5),
+                        Focus::Channels => self.state.selected_channel_index = self.state.selected_channel_index.saturating_sub(5),
+                        Focus::Members => self.state.selected_member_index = self.state.selected_member_index.saturating_sub(5),
+                        Focus::Chat => self.state.chat_scroll_offset += 10,
+                        Focus::Input => {}
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
 
         // Fast Keyboard Navigation Shortcuts
@@ -2383,14 +2598,31 @@ impl App {
             return;
         }
 
-        // Direct Pane Jump with bare 1/2/3/4 when not typing in Input (ideal for tiny/compact mode)
+        // Concord-style horizontal pane movement with h / l / Left / Right (outside Input)
+        if self.state.focus != Focus::Input && key.modifiers == KeyModifiers::NONE {
+            match key.code {
+                KeyCode::Char('h') | KeyCode::Left => {
+                    self.state.focus = self.state.focus.prev(self.state.show_member_rail);
+                    return;
+                }
+                KeyCode::Char('l') | KeyCode::Right => {
+                    self.state.focus = self.state.focus.next(self.state.show_member_rail);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Direct Pane Jump with bare 1/2/3/4 when not typing in Input
         if self.state.focus != Focus::Input && key.modifiers == KeyModifiers::NONE {
             match key.code {
                 KeyCode::Char('1') => {
+                    self.state.show_servers_rail = true;
                     self.state.focus = Focus::Servers;
                     return;
                 }
                 KeyCode::Char('2') => {
+                    self.state.show_channels_rail = true;
                     self.state.focus = Focus::Channels;
                     return;
                 }
@@ -2399,7 +2631,11 @@ impl App {
                     return;
                 }
                 KeyCode::Char('4') => {
-                    self.state.focus = Focus::Input;
+                    if !self.state.show_member_rail {
+                        self.state.show_member_rail = true;
+                        self.state.member_rail_explicitly_toggled = true;
+                    }
+                    self.state.focus = Focus::Members;
                     return;
                 }
                 _ => {}

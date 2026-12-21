@@ -42,8 +42,8 @@ impl<'a> Widget for CommandPaletteModal<'a> {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(theme.primary).add_modifier(Modifier::BOLD))
-                .title(" Quick Switcher (Ctrl+P) ")
-                .title_bottom(" ↑/↓: Navigate • Enter: Jump • Esc: Close ");
+                .title(" Quick Switcher (Ctrl+P / Space Space) ")
+                .title_bottom(" Prefix * for servers • ↑/↓: Navigate • Enter: Jump • Esc: Close ");
 
             let inner = block.inner(area);
             block.render(area, buf);
