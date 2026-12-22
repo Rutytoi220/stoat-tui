@@ -65,14 +65,7 @@ impl<'a> Widget for ContentHeader<'a> {
             };
             let n = ch.display_name(&self.state.users, cur_uid);
             let t = ch.description.clone().unwrap_or_default();
-            let other_user = if ch.channel_type == "DirectMessage" {
-                ch.recipients.as_ref().and_then(|r| {
-                    let uid = r.iter().find(|&id| Some(id.as_str()) != cur_uid).or_else(|| r.first());
-                    uid.and_then(|id| self.state.users.get(id)).cloned()
-                })
-            } else {
-                None
-            };
+            let other_user = self.state.dm_peer_for_channel(&ch);
             (pfx, n, t, other_user, inst_tag)
         } else if is_compact {
             ("", "Stoat".to_string(), String::new(), None, None)

@@ -36,16 +36,7 @@ impl<'a> ChannelsSidebar<'a> {
                             let _ = self.state.resolve_user_in_account(acc_id, r);
                         }
                     }
-                    let recipient_id = if dm.channel_type == "DirectMessage" {
-                        dm.recipients.as_ref().and_then(|r| {
-                            r.iter()
-                                .find(|&id| Some(id.as_str()) != cur_user_id)
-                                .or_else(|| r.first())
-                                .cloned()
-                        })
-                    } else {
-                        None
-                    };
+                    let recipient_id = self.state.dm_peer_id_for_channel(dm);
 
                     // Opt-in linked contact collapsing (only when no single-account filter is active)
                     if self.state.active_account_filter.is_none() && dm.channel_type == "DirectMessage" {

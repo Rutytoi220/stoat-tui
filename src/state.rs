@@ -1006,6 +1006,31 @@ impl AppState {
             .or(self.current_user.as_ref())
     }
 
+    /// Returns the peer user ID for a 1-on-1 `DirectMessage` channel by filtering
+    /// `channel.recipients` against the owning account's `current_user.id`
+    /// (never another account's ID and never blindly selecting self).
+    pub fn dm_peer_id_for_channel(&self, channel: &Channel) -> Option<String> {
+        if channel.channel_type != "DirectMessage" {
+            return None;
+        }
+        let acc_id = self.account_for_channel(&channel.id);
+        let cur_uid = self
+            .current_user_for_account(acc_id)
+            .map(|u| u.id.as_str());
+        let recipients = channel.recipients.as_ref()?;
+        recipients
+            .iter()
+            .find(|id| Some(id.as_str()) != cur_uid)
+            .cloned()
+            .or_else(|| recipients.first().cloned())
+    }
+
+    /// Returns the resolved peer `User` for a 1-on-1 `DirectMessage` channel.
+    pub fn dm_peer_for_channel(&self, channel: &Channel) -> Option<User> {
+        let peer_id = self.dm_peer_id_for_channel(channel)?;
+        self.users.get(&peer_id).cloned()
+    }
+
     pub fn sync_user_relationships(&mut self, account_id: &str, user: &User) {
         if let Some(ref rel) = user.relationship {
             let key = (account_id.to_string(), user.id.clone());

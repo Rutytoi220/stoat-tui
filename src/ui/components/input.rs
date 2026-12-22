@@ -35,15 +35,29 @@ impl<'a> Widget for MessageInput<'a> {
             .map(|a| a.label.as_str())
             .unwrap_or(active_acc_id);
 
-        let ch_name = self
-            .state
-            .active_channel()
-            .map(|c| c.display_name(&self.state.users, self.state.current_user.as_ref().map(|u| u.id.as_str())))
-            .unwrap_or_else(|| "chat".to_string());
-        let placeholder = if area.width < 24 {
-            format!("> #{}", ch_name)
+        let (ch_prefix, ch_name) = if let Some(ch) = self.state.active_channel() {
+            if ch.channel_type == "DirectMessage" {
+                let peer_name = self
+                    .state
+                    .dm_peer_for_channel(ch)
+                    .map(|u| u.name().to_string())
+                    .or_else(|| {
+                        self.state.dm_peer_id_for_channel(ch)
+                    })
+                    .unwrap_or_else(|| "DM".to_string());
+                ("@", peer_name)
+            } else {
+                let acc_id = self.state.account_for_channel(&ch.id);
+                let cur_uid = self.state.current_user_for_account(acc_id).map(|u| u.id.as_str());
+                ("#", ch.display_name(&self.state.users, cur_uid))
+            }
         } else {
-            format!("Message #{}... (Enter to send)", ch_name)
+            ("#", "chat".to_string())
+        };
+        let placeholder = if area.width < 24 {
+            format!("> {}{}", ch_prefix, ch_name)
+        } else {
+            format!("Message {}{}... (Enter to send)", ch_prefix, ch_name)
         };
 
         let surface_bg = if theme.bg == Color::Reset {
@@ -152,7 +166,7 @@ impl<'a> Widget for MessageInput<'a> {
                         inner,
                         start_x + 1,
                         input_y,
-                        &format!(" #{}", ch_name),
+                        &format!(" {}{}", ch_prefix, ch_name),
                         ratatui::style::Style::default().fg(theme.muted),
                     );
                 }

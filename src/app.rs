@@ -292,7 +292,15 @@ impl App {
             map.insert(account_id.clone(), client.clone());
         }
         let aid = AccountId(account_id.clone());
-        if !self.account_handles.contains_key(&aid) {
+        if let Some(old_handle) = self.account_handles.remove(&aid) {
+            let _ = old_handle.cmd_tx.send(BackendCommand::Shutdown);
+        }
+        if let Some(mut old_rt) = self.accounts.remove(&account_id) {
+            if let Some(h) = old_rt.gateway_handle.take() {
+                h.abort();
+            }
+        }
+        {
             let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
             let worker_acc_id = aid.clone();
             let worker_client = client.clone();
@@ -809,6 +817,16 @@ impl App {
                 self.state.channels.insert(ch.id.clone(), ch);
             }
             AppEvent::ApiSessionExpired => {
+                if matches!(
+                    self.state.account_gateway_statuses.get(account_id),
+                    Some(GatewayStatus::Connected { .. })
+                ) {
+                    log_warn!(
+                        "Ignoring stale ApiSessionExpired [{}] because gateway is currently connected",
+                        account_id
+                    );
+                    return;
+                }
                 log_warn!("Handling ApiSessionExpired [{}]: Session expired (preserving token on disk)", account_id);
                 if let Some(rt) = self.accounts.get_mut(account_id) {
                     if let Some(h) = rt.gateway_handle.take() {
@@ -3396,11 +3414,17 @@ impl App {
                 self.state.account_gateway_statuses.insert(account_id.to_string(), GatewayStatus::Connected { latency_ms: 20 });
                 self.state.account_state_mut(&AccountId(account_id.to_string())).gateway_status = GatewayStatus::Connected { latency_ms: 20 };
                 self.state.gateway_status = GatewayStatus::Connected { latency_ms: 20 };
-                if matches!(
-                    self.state.status_message.as_ref().map(|(m, _)| m.as_str()),
-                    Some("Connecting...") | Some("● Online") | Some("Please log in to connect")
-                ) {
-                    self.state.status_message = None;
+                if self.state.login_error.as_deref() == Some("Session expired, please log in again.") {
+                    self.state.login_error = None;
+                }
+                if let Some((ref m, _)) = self.state.status_message {
+                    if m == "Connecting..."
+                        || m == "● Online"
+                        || m == "Please log in to connect"
+                        || m.starts_with("Session expired")
+                    {
+                        self.state.status_message = None;
+                    }
                 }
             }
             GatewayEvent::Latency(ms) => {
@@ -3429,11 +3453,17 @@ impl App {
                         GatewayStatus::Connected { latency_ms } => GatewayStatus::Connected { latency_ms },
                         _ => GatewayStatus::Connected { latency_ms: 20 },
                     };
-                    if matches!(
-                        self.state.status_message.as_ref().map(|(m, _)| m.as_str()),
-                        Some("Connecting...") | Some("● Online")
-                    ) {
-                        self.state.status_message = None;
+                    if self.state.login_error.as_deref() == Some("Session expired, please log in again.") {
+                        self.state.login_error = None;
+                    }
+                    if let Some((ref m, _)) = self.state.status_message {
+                        if m == "Connecting..."
+                            || m == "● Online"
+                            || m == "Please log in to connect"
+                            || m.starts_with("Session expired")
+                        {
+                            self.state.status_message = None;
+                        }
                     }
 
                     // Retain items belonging to OTHER connected accounts; replace only this account's entries

@@ -5,6 +5,60 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::widgets::{Block, Borders, Widget};
 
+fn wrap_text_lines(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 {
+        return vec![String::new()];
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in trimmed.split_whitespace() {
+        let wlen = word.chars().count();
+        let clen = cur.chars().count();
+        if cur.is_empty() {
+            if wlen <= max_width {
+                cur.push_str(word);
+            } else {
+                let mut chunk = String::new();
+                for ch in word.chars() {
+                    if chunk.chars().count() >= max_width {
+                        lines.push(chunk);
+                        chunk = String::new();
+                    }
+                    chunk.push(ch);
+                }
+                cur = chunk;
+            }
+        } else if clen + 1 + wlen <= max_width {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            lines.push(cur);
+            cur = String::new();
+            if wlen <= max_width {
+                cur.push_str(word);
+            } else {
+                let mut chunk = String::new();
+                for ch in word.chars() {
+                    if chunk.chars().count() >= max_width {
+                        lines.push(chunk);
+                        chunk = String::new();
+                    }
+                    chunk.push(ch);
+                }
+                cur = chunk;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
 pub struct MemberRail<'a> {
     state: &'a mut AppState,
 }
@@ -207,10 +261,8 @@ impl<'a> Widget for MemberRail<'a> {
                     return;
                 } else if ch.channel_type == "DirectMessage" {
                     // 1-on-1 DM: Render User Profile Card
-                    let cur_id = self.state.current_user.as_ref().map(|u| u.id.as_str());
-                    let other_id = ch.recipients.as_ref().and_then(|r| {
-                        r.iter().find(|&id| Some(id.as_str()) != cur_id).or_else(|| r.first()).cloned()
-                    });
+                    let acc_id = self.state.account_for_channel(&ch.id).to_string();
+                    let other_id = self.state.dm_peer_id_for_channel(&ch);
 
                     if let Some(uid) = other_id {
                         let user = self.state.users.get(&uid).cloned();
@@ -264,7 +316,6 @@ impl<'a> Widget for MemberRail<'a> {
                             crate::ui::put_cell(buf, content_rect, mid_x, mid_y, c1, ratatui::style::Style::default().fg(badge_fg).bg(badge_bg).add_modifier(Modifier::BOLD));
                             crate::ui::put_cell(buf, content_rect, mid_x + 1, mid_y, c2, ratatui::style::Style::default().fg(badge_fg).bg(badge_bg).add_modifier(Modifier::BOLD));
 
-                            let acc_id = self.state.account_for_user(&uid).to_string();
                             let key = self.state.avatar_cache_key(&acc_id, &uid, "avatar_large");
                             self.state.deferred_image_renders.push((pfp_rect, key.clone()));
                             self.state.request_user_avatar_with_key_in_account(&acc_id, &uid, &key);
@@ -285,12 +336,29 @@ impl<'a> Widget for MemberRail<'a> {
                         if cur_y < content_rect.bottom() {
                             crate::ui::put_cell(buf, content_rect, start_x, cur_y, dot, ratatui::style::Style::default().fg(dot_color));
                             let status_line = if !status_text.is_empty() {
-                                format!(" {} — \"{}\"", presence_label, status_text)
+                                format!("{} — \"{}\"", presence_label, status_text)
                             } else {
-                                format!(" {}", presence_label)
+                                presence_label.to_string()
                             };
-                            crate::ui::write_str(buf, content_rect, start_x + 1, cur_y, &status_line, ratatui::style::Style::default().fg(theme.text));
-                            cur_y += if borderless { 1 } else { 2 };
+                            let status_w = max_w.saturating_sub(2).max(1);
+                            let wrapped_status = wrap_text_lines(&status_line, status_w);
+                            for sline in &wrapped_status {
+                                if cur_y >= content_rect.bottom() {
+                                    break;
+                                }
+                                crate::ui::write_str(
+                                    buf,
+                                    content_rect,
+                                    start_x + 2,
+                                    cur_y,
+                                    sline,
+                                    ratatui::style::Style::default().fg(theme.text),
+                                );
+                                cur_y += 1;
+                            }
+                            if !borderless {
+                                cur_y = cur_y.saturating_add(1);
+                            }
                         }
 
                         if let Some(prof) = profile {
@@ -298,12 +366,22 @@ impl<'a> Widget for MemberRail<'a> {
                                 if !bio.trim().is_empty() && cur_y + 1 < content_rect.bottom() {
                                     crate::ui::write_str(buf, content_rect, start_x, cur_y, "ABOUT ME", ratatui::style::Style::default().fg(theme.muted).add_modifier(Modifier::BOLD));
                                     cur_y += 1;
+                                    let bio_w = max_w.max(1);
                                     for line in bio.lines() {
-                                        if cur_y >= content_rect.bottom() {
-                                            break;
+                                        for wrapped in wrap_text_lines(line, bio_w) {
+                                            if cur_y >= content_rect.bottom() {
+                                                break;
+                                            }
+                                            crate::ui::write_str(
+                                                buf,
+                                                content_rect,
+                                                start_x,
+                                                cur_y,
+                                                &wrapped,
+                                                ratatui::style::Style::default().fg(theme.text),
+                                            );
+                                            cur_y += 1;
                                         }
-                                        crate::ui::write_str(buf, content_rect, start_x, cur_y, line, ratatui::style::Style::default().fg(theme.text));
-                                        cur_y += 1;
                                     }
                                 }
                             }

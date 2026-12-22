@@ -5673,3 +5673,139 @@ fn test_status_bar_ignores_steady_online_and_login_token_masked() {
     assert!(!all_text.contains("super_secret_tok_9876"), "F2 Token tab must not display plaintext token");
     assert!(all_text.contains("••••"), "F2 Token tab must mask token input with bullets");
 }
+
+#[test]
+fn test_multi_account_dm_peer_profile_composer_and_wrapping() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Channel, Presence, User, UserProfile, UserStatus};
+    use stoat_tui::state::{ActiveRail, AppState};
+
+    let cfg = Config::default();
+    let mut state = AppState::new(cfg);
+    state.show_login_modal = false;
+    state.show_member_rail = true;
+
+    let primary_self = User {
+        id: "u_primary_self".to_string(),
+        username: "PrimarySelf".to_string(),
+        display_name: Some("PrimarySelf".to_string()),
+        ..Default::default()
+    };
+    let secondary_self = User {
+        id: "u_sec_self".to_string(),
+        username: "SecSelf".to_string(),
+        display_name: Some("SecSelf".to_string()),
+        ..Default::default()
+    };
+    let peer = User {
+        id: "u_roman".to_string(),
+        username: "roman".to_string(),
+        display_name: Some("Roman".to_string()),
+        status: Some(UserStatus {
+            presence: Some(Presence::Online),
+            text: Some("i use arch btw and love terminals".to_string()),
+        }),
+        ..Default::default()
+    };
+
+    // Global primary current_user differs from secondary account's current_user
+    state.current_user = Some(primary_self.clone());
+    state.account_users.insert("primary".to_string(), primary_self.clone());
+    state.account_users.insert("selfhosted".to_string(), secondary_self.clone());
+    state.users.insert(primary_self.id.clone(), primary_self);
+    state.users.insert(secondary_self.id.clone(), secondary_self);
+    state.users.insert(peer.id.clone(), peer.clone());
+    state.user_profiles.insert(
+        peer.id.clone(),
+        UserProfile {
+            content: Some("projects completed: many cool tools built".to_string()),
+            background: None,
+        },
+    );
+
+    // Secondary DM where self_user_id is recipients[0]
+    let dm = Channel {
+        id: "dm_roman_sec".to_string(),
+        channel_type: "DirectMessage".to_string(),
+        recipients: Some(vec!["u_sec_self".to_string(), "u_roman".to_string()]),
+        ..Default::default()
+    };
+    state.channel_accounts.insert(dm.id.clone(), "selfhosted".to_string());
+    state.channels.insert(dm.id.clone(), dm.clone());
+    state.dms.push(dm.clone());
+    state.active_rail = ActiveRail::DirectMessages;
+    state.active_server_id = None;
+    state.active_channel_id = Some(dm.id.clone());
+
+    assert_eq!(state.dm_peer_id_for_channel(&dm).as_deref(), Some("u_roman"));
+    assert_eq!(
+        state.dm_peer_for_channel(&dm).as_ref().map(|u| u.name()),
+        Some("Roman")
+    );
+
+    let backend = TestBackend::new(110, 26);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+
+    let rect_text = |r: ratatui::layout::Rect| -> String {
+        (r.top()..r.bottom())
+            .map(|y| (r.left()..r.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let header_txt = rect_text(state.rect_header);
+    let input_txt = rect_text(state.rect_input);
+    let profile_txt = rect_text(state.rect_members);
+
+    assert!(header_txt.contains("Roman"), "header should show Roman: {:?}", header_txt);
+    assert!(input_txt.contains("Message @Roman"), "composer should use @Roman: {:?}", input_txt);
+    assert!(!input_txt.contains("SecSelf"), "composer must not show self: {:?}", input_txt);
+    assert!(profile_txt.contains("Roman") && profile_txt.contains("@roman"), "profile must show Roman: {:?}", profile_txt);
+    assert!(!profile_txt.contains("SecSelf") && !profile_txt.contains("PrimarySelf"), "profile must not show self: {:?}", profile_txt);
+    assert!(profile_txt.contains("terminals"), "status text should wrap without clipping end: {:?}", profile_txt);
+    assert!(profile_txt.contains("built"), "bio should wrap without clipping end: {:?}", profile_txt);
+}
+
+#[tokio::test]
+async fn test_session_expired_ignored_when_connected_and_cleared_on_authenticated() {
+    use stoat_tui::event::AppEvent;
+    use stoat_tui::gateway::GatewayEvent;
+    use stoat_tui::state::GatewayStatus;
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let (cfg, _guard) = isolated_config(None);
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+
+    // Connected account ignores a stale ApiSessionExpired
+    app.state.account_gateway_statuses.insert(
+        "primary".to_string(),
+        GatewayStatus::Connected { latency_ms: 20 },
+    );
+    app.state.gateway_status = GatewayStatus::Connected { latency_ms: 20 };
+    app.state.show_login_modal = false;
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "primary".to_string(),
+        event: Box::new(AppEvent::ApiSessionExpired),
+    })
+    .await;
+    assert!(!app.state.show_login_modal, "stale 401 on live connected account must not open login modal");
+    assert!(matches!(app.state.gateway_status, GatewayStatus::Connected { .. }));
+
+    // Existing Session expired status clears on Authenticated
+    app.state.set_status("Session expired on selfhosted (press F2 to re-auth)");
+    app.state.login_error = Some("Session expired, please log in again.".to_string());
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "selfhosted".to_string(),
+        event: Box::new(AppEvent::Gateway(GatewayEvent::Authenticated)),
+    })
+    .await;
+    assert!(app.state.status_message.is_none(), "Authenticated must clear Session expired status");
+    assert!(app.state.login_error.is_none(), "Authenticated must clear Session expired login error");
+}
