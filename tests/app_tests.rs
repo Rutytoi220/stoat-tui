@@ -6366,3 +6366,104 @@ fn test_reply_preview_resolves_custom_emojis_before_truncation_and_account_isola
     assert!(chat_txt.contains("╭─ @Alice: nice :catjam:"), "reply preview should show resolved emoji: {:?}", chat_txt);
     assert!(!chat_txt.contains(EMOJI_ID), "raw emoji ULID must not appear in rendered chat: {:?}", chat_txt);
 }
+
+#[test]
+fn test_reaction_pills_resolve_bare_ulid_custom_emojis_account_scoped() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Channel, Message, Server, User};
+    use stoat_tui::state::{ActiveRail, AppState};
+
+    const CATBOY_ID: &str = "01M6SAQ1532412JQ9HD0V0VRD9";
+    const UNKNOWN_ID: &str = "01HZZZZZZZZZZZZZZZZZZZZZZZ";
+
+    let mut cfg = Config::default();
+    cfg.transparent_bg = true;
+    let mut state = AppState::new(cfg);
+    state.show_login_modal = false;
+    state.show_member_rail = false;
+
+    let (em_tx, mut em_rx) = tokio::sync::mpsc::unbounded_channel();
+    state.emoji_fetch_tx = Some(em_tx);
+    state.insert_emoji_in_account("primary", CATBOY_ID.to_string(), "catboy".to_string());
+    state.insert_emoji_in_account("selfhosted", CATBOY_ID.to_string(), "other_cat".to_string());
+
+    state.servers.push(Server {
+        id: "srv_rx".to_string(),
+        name: "RxSrv".to_string(),
+        channels: vec!["ch_rx".to_string()],
+        ..Default::default()
+    });
+    state.channels.insert(
+        "ch_rx".to_string(),
+        Channel {
+            id: "ch_rx".to_string(),
+            channel_type: "TextChannel".to_string(),
+            name: Some("general".to_string()),
+            server: Some("srv_rx".to_string()),
+            ..Default::default()
+        },
+    );
+    state.channel_accounts.insert("ch_rx".to_string(), "primary".to_string());
+    state.users.insert(
+        "u_a".to_string(),
+        User {
+            id: "u_a".to_string(),
+            username: "Alice".to_string(),
+            ..Default::default()
+        },
+    );
+
+    let mut reactions = std::collections::HashMap::new();
+    reactions.insert(CATBOY_ID.to_string(), vec!["u_a".to_string()]);
+    reactions.insert("🙂".to_string(), vec!["u_a".to_string()]);
+    reactions.insert(UNKNOWN_ID.to_string(), vec!["u_a".to_string()]);
+
+    state.messages.insert(
+        "ch_rx".to_string(),
+        vec![Message {
+            id: "01TESTMSG00000000000000020".to_string(),
+            channel: "ch_rx".to_string(),
+            author: "u_a".to_string(),
+            content: Some("react test".to_string()),
+            reactions: Some(reactions),
+            ..Default::default()
+        }],
+    );
+    state.active_rail = ActiveRail::Server("srv_rx".to_string());
+    state.active_server_id = Some("srv_rx".to_string());
+    state.active_channel_id = Some("ch_rx".to_string());
+
+    let backend = TestBackend::new(110, 22);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+
+    let chat_txt: String = (state.rect_chat.top()..state.rect_chat.bottom())
+        .map(|y| (state.rect_chat.left()..state.rect_chat.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(chat_txt.contains("[ :catboy: 1 ]"), "expected resolved custom reaction pill: {:?}", chat_txt);
+    assert!(!chat_txt.contains(CATBOY_ID), "bare custom reaction ULID must not leak: {:?}", chat_txt);
+    assert!(chat_txt.contains("[ 🙂  1 ]") || chat_txt.contains("[ 🙂 1 ]"), "unicode reaction must stay intact: {:?}", chat_txt);
+
+    // Uncached bare ULID reaction enqueues async fetch scoped to owning account
+    let (got_acc, got_id) = em_rx.try_recv().expect("expected async emoji fetch for uncached reaction");
+    assert_eq!(got_acc, "primary");
+    assert_eq!(got_id, UNKNOWN_ID);
+
+    // Repeated render must NOT re-queue the same pending bare ULID
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut state)).unwrap();
+    assert!(em_rx.try_recv().is_err(), "pending bare ULID reaction must not loop on redraw");
+
+    // Multi-account isolation: switching channel owner to selfhosted shows :other_cat:
+    state.channel_accounts.insert("ch_rx".to_string(), "selfhosted".to_string());
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut state)).unwrap();
+    let buf2 = terminal.backend().buffer().clone();
+    let chat_txt2: String = (state.rect_chat.top()..state.rect_chat.bottom())
+        .map(|y| (state.rect_chat.left()..state.rect_chat.right()).map(|x| buf2[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(chat_txt2.contains("[ :other_cat: 1 ]"), "expected selfhosted emoji name: {:?}", chat_txt2);
+    assert!(!chat_txt2.contains("[ :catboy: 1 ]"));
+}

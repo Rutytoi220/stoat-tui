@@ -508,12 +508,31 @@ impl<'a> Widget for ChatFeed<'a> {
                 }
             }
 
-            // 5. Reactions
+            // 5. Reactions (resolve bare ULID custom emojis via account-scoped cache)
             if let Some(ref reactions) = msg.reactions {
                 if !reactions.is_empty() {
+                    let emoji_map = self.state.emoji_cache_for_account(&msg_acc);
                     let mut rx_spans = vec![Span::styled("    ", Style::default())];
                     for (emoji, uids) in reactions {
-                        let rx_str = format!(" [ {} {} ] ", emoji, uids.len());
+                        let disp = if crate::state::is_ulid(emoji) {
+                            if let Some(name) = emoji_map.get(emoji) {
+                                format!(":{}:", name)
+                            } else {
+                                if let Some(ref tx) = self.state.emoji_fetch_tx {
+                                    if let Ok(mut pending) = self.state.pending_emoji_fetches.lock() {
+                                        if !self.state.emoji_missing.contains(emoji)
+                                            && pending.insert(emoji.clone())
+                                        {
+                                            let _ = tx.send((msg_acc.clone(), emoji.clone()));
+                                        }
+                                    }
+                                }
+                                emoji.clone()
+                            }
+                        } else {
+                            emoji.clone()
+                        };
+                        let rx_str = format!(" [ {} {} ] ", disp, uids.len());
                         rx_spans.push(Span::styled(
                             rx_str,
                             Style::default().fg(Color::White).bg(Color::Rgb(40, 40, 50)),
