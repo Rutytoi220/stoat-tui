@@ -83,8 +83,15 @@ impl<'a> Widget for MemberRail<'a> {
         } else {
             let sid = self.state.active_server_id.as_deref().unwrap_or("");
             let count = self.state.members.get(sid).map(|m| m.len()).unwrap_or(0);
+            let loading = !sid.is_empty() && !self.state.fetched_member_servers.contains(sid);
             if count > 0 {
-                format!("MEMBERS ({})", count)
+                if loading {
+                    format!("MEMBERS ({}…)", count)
+                } else {
+                    format!("MEMBERS ({})", count)
+                }
+            } else if loading {
+                "MEMBERS (…)".to_string()
             } else {
                 "MEMBERS".to_string()
             }
@@ -105,7 +112,7 @@ impl<'a> Widget for MemberRail<'a> {
                     dx,
                     cur_y,
                     '─',
-                    ratatui::style::Style::default().fg(ratatui::style::Color::Rgb(45, 45, 50)),
+                    ratatui::style::Style::default().fg(theme.border_unfocused),
                 );
             }
             cur_y += 1;

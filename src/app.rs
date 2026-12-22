@@ -3396,7 +3396,12 @@ impl App {
                 self.state.account_gateway_statuses.insert(account_id.to_string(), GatewayStatus::Connected { latency_ms: 20 });
                 self.state.account_state_mut(&AccountId(account_id.to_string())).gateway_status = GatewayStatus::Connected { latency_ms: 20 };
                 self.state.gateway_status = GatewayStatus::Connected { latency_ms: 20 };
-                self.state.set_status("● Online");
+                if matches!(
+                    self.state.status_message.as_ref().map(|(m, _)| m.as_str()),
+                    Some("Connecting...") | Some("● Online") | Some("Please log in to connect")
+                ) {
+                    self.state.status_message = None;
+                }
             }
             GatewayEvent::Latency(ms) => {
                 self.state.account_gateway_statuses.insert(account_id.to_string(), GatewayStatus::Connected { latency_ms: ms });
@@ -3424,7 +3429,12 @@ impl App {
                         GatewayStatus::Connected { latency_ms } => GatewayStatus::Connected { latency_ms },
                         _ => GatewayStatus::Connected { latency_ms: 20 },
                     };
-                    self.state.set_status("● Online");
+                    if matches!(
+                        self.state.status_message.as_ref().map(|(m, _)| m.as_str()),
+                        Some("Connecting...") | Some("● Online")
+                    ) {
+                        self.state.status_message = None;
+                    }
 
                     // Retain items belonging to OTHER connected accounts; replace only this account's entries
                     self.state.purge_account_items(account_id);

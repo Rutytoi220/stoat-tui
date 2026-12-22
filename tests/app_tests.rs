@@ -580,7 +580,7 @@ async fn test_ready_and_authenticated_gateway_sync() {
     }
     assert_eq!(
         app.state.status_message.as_ref().map(|(msg, _)| msg.as_str()),
-        Some("● Online")
+        None
     );
 }
 
@@ -5574,18 +5574,22 @@ fn test_right_rail_border_aligned_header_focus_and_empty_chat_wrap() {
         (x0..x1).map(|x| b[(x, y)].symbol()).collect()
     };
 
-    // Row 0 has # General and MEMBERS (1) aligned on the same row
+    // Row 0 has # General and MEMBERS (1…) while initial member fetch is in flight
     let header_line = row_text(&buf, 0, state.rect_header.left(), state.rect_header.right());
     let mem_row0 = row_text(&buf, 0, mem_rect.left(), mem_rect.right());
     assert!(header_line.contains("General"), "header missing General: {:?}", header_line);
     assert!(header_line.contains("Members"), "header missing Members toggle: {:?}", header_line);
-    assert!(mem_row0.contains("MEMBERS (1)"), "member rail row 0 missing MEMBERS (1): {:?}", mem_row0);
+    assert!(mem_row0.contains("MEMBERS (1…)"), "member rail row 0 missing loading cue MEMBERS (1…): {:?}", mem_row0);
     assert!(!mem_row0.contains("Alice"), "first member must not sit on header row: {:?}", mem_row0);
 
-    // Row 1 has horizontal divider ─ in member rail
+    // Row 1 has horizontal divider ─ in member rail matching header divider theme color
     let mem_row1 = row_text(&buf, 1, mem_rect.left(), mem_rect.right());
     assert!(mem_row1.contains("─"), "member rail row 1 missing ─ divider: {:?}", mem_row1);
     assert!(!mem_row1.contains("Alice"), "first member must not sit on divider row: {:?}", mem_row1);
+    let mem_div_fg = buf[(mem_rect.left() + 2, 1)].fg;
+    let header_div_fg = buf[(state.rect_header.left() + 2, state.rect_header.bottom() - 1)].fg;
+    assert_eq!(mem_div_fg, state.theme.border_unfocused, "member divider should use theme.border_unfocused");
+    assert_eq!(mem_div_fg, header_div_fg, "member divider should match header divider color");
 
     // First member row starts strictly below row 1
     let mut alice_y = None;
@@ -5613,17 +5617,59 @@ fn test_right_rail_border_aligned_header_focus_and_empty_chat_wrap() {
 
     let unfocused_border_fg = buf[(mem_rect.left(), 3)].fg;
 
-    // 2. Focus pane 4 (Focus::Members) and verify divider color highlights
+    // 2. Focus pane 4 (Focus::Members) and mark members fetched -> divider highlights & cue clears
     state.focus = Focus::Members;
+    state.fetched_member_servers.insert("srv_ui".to_string());
     terminal
         .draw(|f| {
             stoat_tui::ui::render(f, &mut state);
         })
         .unwrap();
     let focused_buf = terminal.backend().buffer().clone();
+    let mem_row0_after = row_text(&focused_buf, 0, mem_rect.left(), mem_rect.right());
+    assert!(mem_row0_after.contains("MEMBERS (1)"), "expected MEMBERS (1) after fetch: {:?}", mem_row0_after);
+    assert!(!mem_row0_after.contains("…"), "loading cue should clear after fetch: {:?}", mem_row0_after);
     let focused_border_fg = focused_buf[(mem_rect.left(), 3)].fg;
     assert_ne!(
         unfocused_border_fg, focused_border_fg,
         "focusing Focus::Members should visually highlight the │ divider"
     );
+}
+
+#[test]
+fn test_status_bar_ignores_steady_online_and_login_token_masked() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::User;
+    use stoat_tui::state::{AppState, LoginTab};
+
+    let cfg = Config::default();
+    let mut state = AppState::new(cfg);
+    state.show_login_modal = false;
+    state.current_user = Some(User {
+        id: "u_me".to_string(),
+        username: "me".to_string(),
+        ..Default::default()
+    });
+    state.status_message = Some(("● Online".to_string(), chrono::Utc::now()));
+
+    let backend = TestBackend::new(110, 22);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let footer: String = (0..110).map(|x| buf[(x, 21)].symbol()).collect();
+    assert!(footer.contains("F2") && footer.contains("Settings") && footer.contains("Friends"), "steady ● Online must not suppress footer hints: {:?}", footer);
+
+    // Token input in F2 modal must be masked with •
+    state.show_login_modal = true;
+    state.login_tab = LoginTab::Token;
+    state.login_token_input = "super_secret_tok_9876".to_string();
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut state)).unwrap();
+    let modal_buf = terminal.backend().buffer().clone();
+    let all_text: String = (0..22)
+        .map(|y| (0..110).map(|x| modal_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!all_text.contains("super_secret_tok_9876"), "F2 Token tab must not display plaintext token");
+    assert!(all_text.contains("••••"), "F2 Token tab must mask token input with bullets");
 }

@@ -227,7 +227,7 @@ impl<'a> Widget for ChannelsSidebar<'a> {
                 cur_y += 1;
 
                 for dx in start_x..start_x.saturating_add(max_w as u16) {
-                    crate::ui::put_cell(buf, content_rect, dx, cur_y, '─', Style::default().fg(Color::Rgb(45, 45, 50)));
+                    crate::ui::put_cell(buf, content_rect, dx, cur_y, '─', Style::default().fg(theme.border_unfocused));
                 }
                 cur_y += 1;
             }
@@ -254,7 +254,7 @@ impl<'a> Widget for ChannelsSidebar<'a> {
                     cur_y += 1;
                     if cur_y < area.bottom() {
                         for dx in start_x..start_x.saturating_add(max_w as u16) {
-                            crate::ui::put_cell(buf, content_rect, dx, cur_y, '─', Style::default().fg(Color::Rgb(45, 45, 50)));
+                            crate::ui::put_cell(buf, content_rect, dx, cur_y, '─', Style::default().fg(theme.border_unfocused));
                         }
                         cur_y += 1;
                     }

@@ -53,6 +53,11 @@ pub fn sanitize_status_text(raw: &str) -> String {
         .join(" ")
 }
 
+fn is_steady_online_status(msg: &str) -> bool {
+    let trimmed = msg.trim().trim_start_matches('●').trim();
+    trimmed.eq_ignore_ascii_case("online")
+}
+
 pub struct StatusBar<'a> {
     state: &'a AppState,
 }
@@ -83,7 +88,9 @@ impl<'a> Widget for StatusBar<'a> {
         // Compact tiny bar when width < 36
         if area.width < 36 {
             let recent_status = self.state.status_message.as_ref().and_then(|(msg, ts)| {
-                if chrono::Utc::now().signed_duration_since(*ts).num_seconds() < 8 {
+                if !is_steady_online_status(msg)
+                    && chrono::Utc::now().signed_duration_since(*ts).num_seconds() < 8
+                {
                     Some(msg.as_str())
                 } else {
                     None
@@ -164,7 +171,9 @@ impl<'a> Widget for StatusBar<'a> {
 
         // 2. Recent status message OR dynamic contextual hotkeys for the current pane
         let recent_status = self.state.status_message.as_ref().and_then(|(msg, ts)| {
-            if chrono::Utc::now().signed_duration_since(*ts).num_seconds() < 8 {
+            if !is_steady_online_status(msg)
+                && chrono::Utc::now().signed_duration_since(*ts).num_seconds() < 8
+            {
                 Some(msg.as_str())
             } else {
                 None

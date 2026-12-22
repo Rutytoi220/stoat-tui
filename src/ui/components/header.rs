@@ -34,7 +34,7 @@ impl<'a> Widget for ContentHeader<'a> {
         if area.height >= 2 {
             let block = Block::default()
                 .borders(Borders::BOTTOM)
-                .border_style(Style::default().fg(Color::Rgb(45, 45, 50)));
+                .border_style(Style::default().fg(theme.border_unfocused));
             block.render(area, buf);
         }
 

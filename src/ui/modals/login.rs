@@ -588,12 +588,13 @@ impl<'a> Widget for LoginModal<'a> {
                             crate::ui::put_cell(buf, tok_limit, start_x + 1, cur_y, ' ', Style::default().bg(Color::White).fg(Color::Black));
                         }
                     } else {
+                        let masked: String = "•".repeat(self.state.login_token_input.chars().count());
                         let tx = crate::ui::write_str(
                             buf,
                             tok_limit,
                             start_x + 1,
                             cur_y,
-                            &self.state.login_token_input,
+                            &masked,
                             Style::default().fg(Color::White).bg(tok_bg),
                         );
                         if is_tok_focused {
