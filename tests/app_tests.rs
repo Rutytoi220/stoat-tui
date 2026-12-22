@@ -2808,17 +2808,18 @@ async fn test_login_email_friendly_name_and_structured_errors() {
         err2
     );
 
-    // 3. MFA challenge surfaces clear Token tab guidance
-    let err3 = client
+    // 3. MFA challenge returns typed LoginResponse::MFA with ticket & allowed_methods
+    let mfa_res = client
         .login_email("alice@example.com", "pw123")
         .await
-        .expect_err("Should return MFA guidance error")
-        .to_string();
-    assert!(
-        err3.contains("Account has 2FA/MFA enabled — log in via Token tab instead"),
-        "Expected MFA guidance message, got: {}",
-        err3
-    );
+        .expect("Should return typed MFA challenge instead of legacy error");
+    match mfa_res {
+        LoginResponse::MFA { ticket, allowed_methods } => {
+            assert!(!ticket.is_empty(), "MFA ticket should be non-empty");
+            assert!(!allowed_methods.is_empty(), "allowed_methods should be non-empty");
+        }
+        other => panic!("Expected LoginResponse::MFA, got {:?}", other),
+    }
 
     // 4. Success returns session token
     let ok_res = client

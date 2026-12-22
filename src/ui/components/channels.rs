@@ -344,8 +344,17 @@ impl<'a> Widget for ChannelsSidebar<'a> {
                     if let Some(ref tag) = instance_tag {
                         let used = clipped.chars().count();
                         let rem = avail_name_w.saturating_sub(used);
-                        if rem >= 4 {
-                            let tag_str: String = format!(" ({})", tag).chars().take(rem).collect();
+                        let full = format!(" ({})", tag);
+                        let tag_str = if rem >= full.chars().count() {
+                            Some(full)
+                        } else if rem >= 5 {
+                            let inner_keep = rem.saturating_sub(4);
+                            let short: String = tag.chars().take(inner_keep).collect();
+                            Some(format!(" ({}…)", short))
+                        } else {
+                            None
+                        };
+                        if let Some(ref ts) = tag_str {
                             let row_bg = if is_active {
                                 theme.item_selected_bg
                             } else if is_selected {
@@ -358,7 +367,7 @@ impl<'a> Widget for ChannelsSidebar<'a> {
                                 content_rect,
                                 next_cx,
                                 cur_y,
-                                &tag_str,
+                                ts,
                                 Style::default().fg(theme.muted).bg(row_bg),
                             );
                         }

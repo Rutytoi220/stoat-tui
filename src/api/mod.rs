@@ -342,9 +342,29 @@ impl DeltaClient {
 
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_body) {
             if val.get("result").and_then(|v| v.as_str()) == Some("MFA") {
-                let msg = "Account has 2FA/MFA enabled — log in via Token tab instead";
-                log_warn!("POST {} returned result=MFA: {}", url, msg);
-                return Err(anyhow!(msg));
+                if let Ok(mfa_resp) = serde_json::from_value::<LoginResponse>(val.clone()) {
+                    log_info!("POST {} returned result=MFA challenge", url);
+                    return Ok(mfa_resp);
+                }
+                let ticket = val
+                    .get("ticket")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let allowed_methods = val
+                    .get("allowed_methods")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                log_info!("POST {} returned result=MFA challenge (fallback parse)", url);
+                return Ok(LoginResponse::MFA {
+                    ticket,
+                    allowed_methods,
+                });
             }
             if val.get("result").and_then(|v| v.as_str()) == Some("Disabled") {
                 return Err(anyhow!("Account is disabled"));
@@ -383,9 +403,6 @@ impl DeltaClient {
 
         if let Ok(login_resp) = serde_json::from_str::<LoginResponse>(&raw_body) {
             return match login_resp {
-                LoginResponse::MFA { .. } => Err(anyhow!(
-                    "Account has 2FA/MFA enabled — log in via Token tab instead"
-                )),
                 LoginResponse::Disabled => Err(anyhow!("Account is disabled")),
                 other => Ok(other),
             };

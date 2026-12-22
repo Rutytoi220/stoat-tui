@@ -177,14 +177,27 @@ impl<'a> Widget for ContentHeader<'a> {
             Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
         );
         if let Some(ref tag) = instance_tag {
-            cur_x = crate::ui::write_str(
-                buf,
-                name_limit,
-                cur_x,
-                cur_y,
-                &format!(" ({})", tag),
-                Style::default().fg(theme.muted),
-            );
+            let rem = title_right_limit.saturating_sub(cur_x) as usize;
+            let full = format!(" ({})", tag);
+            let tag_str = if rem >= full.chars().count() {
+                Some(full)
+            } else if rem >= 5 {
+                let inner_keep = rem.saturating_sub(4);
+                let short: String = tag.chars().take(inner_keep).collect();
+                Some(format!(" ({}…)", short))
+            } else {
+                None
+            };
+            if let Some(ref ts) = tag_str {
+                cur_x = crate::ui::write_str(
+                    buf,
+                    name_limit,
+                    cur_x,
+                    cur_y,
+                    ts,
+                    Style::default().fg(theme.muted),
+                );
+            }
         }
 
         // Separator and topic if room remains
