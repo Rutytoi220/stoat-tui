@@ -52,6 +52,11 @@ pub enum AppEvent {
     ImageFetchFailed { key: String },
     AttachmentUploaded { id: String, filename: String },
     AttachmentUploadFailed(String),
+    ExternalPickerFinished {
+        account_id: String,
+        autumn_url: String,
+        result: Result<Vec<std::path::PathBuf>, String>,
+    },
     AutumnUrlResolved(String),
     LivekitUrlResolved(String),
     LivekitNodeResolved { node_name: String, url: Option<String> },

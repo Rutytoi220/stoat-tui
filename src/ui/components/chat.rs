@@ -321,7 +321,14 @@ impl<'a> Widget for ChatFeed<'a> {
                 for att in attachments {
                     let name = att.filename.as_deref().unwrap_or("file");
                     let size_str = att.size.map(format_bytes).unwrap_or_else(|| "unknown size".to_string());
-                    let badge = format!("    📎 {} ({})", name, size_str);
+                    let prefix_str = if is_compact { " 📎 " } else { "    📎 " };
+                    let suffix_str = format!(" ({})", size_str);
+                    // Reserve >= 1 cell right padding so size suffix never clips into │ border
+                    let max_badge_w = (max_line_w as usize).saturating_sub(1);
+                    let fixed_w = unicode_width::UnicodeWidthStr::width(prefix_str) + suffix_str.chars().count();
+                    let name_budget = max_badge_w.saturating_sub(fixed_w).max(4);
+                    let disp_name = crate::ui::components::input::truncate_filename_middle(name, name_budget);
+                    let badge = format!("{}{}{}", prefix_str, disp_name, suffix_str);
 
                     // Check if attachment is an image
                     let is_image = att.content_type.as_deref().map(|c| c.starts_with("image/")).unwrap_or(false)

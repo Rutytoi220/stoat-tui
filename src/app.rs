@@ -1187,6 +1187,24 @@ impl App {
             AppEvent::AttachmentUploadFailed(err) => {
                 self.state.set_status(format!("❌ Upload failed: {}", err));
             }
+            AppEvent::ExternalPickerFinished {
+                account_id,
+                autumn_url,
+                result,
+            } => {
+                self.state.external_picker_running = false;
+                match result {
+                    Ok(paths) if paths.is_empty() => {
+                        self.state.status_message = None;
+                    }
+                    Ok(paths) => {
+                        self.upload_files_for_account(paths, account_id, autumn_url, Vec::new());
+                    }
+                    Err(err) => {
+                        self.state.set_status(format!("File picker error: {}", err));
+                    }
+                }
+            }
             AppEvent::UserProfileUpdated {
                 account_id: upd_acc_id,
                 user,
@@ -3876,9 +3894,80 @@ impl App {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
         {
+            if !crate::picker::should_suspend_for_picker(&cmd, self.state.config.file_picker_suspend)
+            {
+                if self.state.external_picker_running {
+                    self.state.set_status("File picker is already open");
+                    return;
+                }
+                self.state.external_picker_running = true;
+                let tx = self.event_tx.clone();
+                let acc_c = acc_id.clone();
+                let autumn_c = autumn_url.clone();
+                tokio::spawn(async move {
+                    let chooser_path = match crate::picker::create_secure_temp_file("stoat-tui-chooser", "txt") {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = tx
+                                .send(AppEvent::ExternalPickerFinished {
+                                    account_id: acc_c,
+                                    autumn_url: autumn_c,
+                                    result: Err(format!("Failed to create chooser file: {}", e)),
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+                    let argv = match crate::picker::parse_file_picker_command(&cmd, &chooser_path) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&chooser_path);
+                            let _ = tx
+                                .send(AppEvent::ExternalPickerFinished {
+                                    account_id: acc_c,
+                                    autumn_url: autumn_c,
+                                    result: Err(e),
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+                    let status = tokio::process::Command::new(&argv[0])
+                        .args(&argv[1..])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .await;
+                    let result = match status {
+                        Ok(st) => {
+                            let contents = std::fs::read_to_string(&chooser_path).unwrap_or_default();
+                            let _ = std::fs::remove_file(&chooser_path);
+                            if !st.success() && contents.trim().is_empty() {
+                                Ok(Vec::new())
+                            } else {
+                                Ok(crate::picker::parse_chooser_output(&contents))
+                            }
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&chooser_path);
+                            Err(format!("Failed to launch '{}': {}", argv[0], e))
+                        }
+                    };
+                    let _ = tx
+                        .send(AppEvent::ExternalPickerFinished {
+                            account_id: acc_c,
+                            autumn_url: autumn_c,
+                            result,
+                        })
+                        .await;
+                });
+                return;
+            }
             self.state.pending_external_picker = Some(crate::state::PendingExternalPicker {
-                command_template: cmd.to_string(),
+                command_template: cmd,
                 account_id: acc_id,
                 autumn_url,
             });
@@ -5687,8 +5776,16 @@ impl App {
                     .clone()
                     .unwrap_or_default();
             }
-            n if n >= 9 => {
-                let acc_idx = n - 9;
+            9 => {
+                self.state.config.file_picker_suspend = match self.state.config.file_picker_suspend {
+                    None => Some(false),
+                    Some(false) => Some(true),
+                    Some(true) => None,
+                };
+                let _ = self.state.config.save();
+            }
+            n if n >= 10 => {
+                let acc_idx = n - 10;
                 if let Some(acc) = self.state.config.accounts.get(acc_idx).cloned() {
                     self.remove_account_by_id(&acc.id);
                 }

@@ -256,6 +256,12 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_picker: Option<String>,
 
+    /// Whether to suspend the TUI (leave alt-screen/raw mode) when launching `file_picker`.
+    /// When omitted (`None`), auto-detects: `false` for terminal/GUI wrappers (`kitty`, `foot`,
+    /// `alacritty`, `wezterm`, `ghostty`, `zenity`, `kdialog`, `yad`), `true` for direct TUI pickers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_picker_suspend: Option<bool>,
+
     #[serde(default)]
     pub theme: ThemeConfig,
 
@@ -359,6 +365,7 @@ impl Default for Config {
             transparent_bg: false,
             transparent_modals: false,
             file_picker: None,
+            file_picker_suspend: None,
             theme: ThemeConfig::default(),
             accounts: Vec::new(),
             explicit_token_cleared: false,

@@ -6187,3 +6187,79 @@ fn test_post_picker_reset_placements_and_full_redraw_keeps_all_panes() {
     assert!(all.contains("MEMBERS (1"), "members rail must render after picker reset");
     assert!(all.contains("@Alice"), "footer user must render after picker reset");
 }
+
+#[test]
+fn test_should_suspend_for_picker_and_chat_attachment_badge_truncates() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Channel, FileObject, Message, Server};
+    use stoat_tui::picker::should_suspend_for_picker;
+    use stoat_tui::state::{ActiveRail, AppState};
+
+    assert!(!should_suspend_for_picker("kitty --class file_chooser -e yazi --chooser-file {chooser}", None));
+    assert!(!should_suspend_for_picker("foot -e yazi --chooser-file {chooser}", None));
+    assert!(!should_suspend_for_picker("alacritty -e lf -selection-path {chooser}", None));
+    assert!(!should_suspend_for_picker("zenity --file-selection {chooser}", None));
+    assert!(!should_suspend_for_picker("kdialog --getopenfilename {chooser}", None));
+    assert!(should_suspend_for_picker("yazi", None));
+    assert!(should_suspend_for_picker("yazi --chooser-file {chooser}", None));
+    assert!(should_suspend_for_picker("lf", None));
+    assert!(should_suspend_for_picker("kitty -e yazi --chooser-file {chooser}", Some(true)));
+    assert!(!should_suspend_for_picker("yazi", Some(false)));
+
+    // Sent attachment badge with long filename in a narrow chat pane must keep (926 KB) intact
+    let mut cfg = Config::default();
+    cfg.transparent_bg = true;
+    let mut state = AppState::new(cfg);
+    state.show_login_modal = false;
+    state.show_member_rail = true;
+    state.servers.push(Server {
+        id: "srv_a".to_string(),
+        name: "Srv".to_string(),
+        channels: vec!["ch_a".to_string()],
+        ..Default::default()
+    });
+    state.channels.insert(
+        "ch_a".to_string(),
+        Channel {
+            id: "ch_a".to_string(),
+            channel_type: "TextChannel".to_string(),
+            name: Some("general".to_string()),
+            server: Some("srv_a".to_string()),
+            ..Default::default()
+        },
+    );
+    state.messages.insert(
+        "ch_a".to_string(),
+        vec![Message {
+            id: "01TESTMSG00000000000000001".to_string(),
+            channel: "ch_a".to_string(),
+            author: "u_1".to_string(),
+            attachments: Some(vec![FileObject {
+                id: "att_long".to_string(),
+                filename: Some("Screenshot_2026-12-22_11:37:15.png".to_string()),
+                size: Some(926 * 1024),
+                content_type: Some("image/png".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }],
+    );
+    state.active_rail = ActiveRail::Server("srv_a".to_string());
+    state.active_server_id = Some("srv_a".to_string());
+    state.active_channel_id = Some("ch_a".to_string());
+
+    let backend = TestBackend::new(96, 22);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+
+    let chat_txt: String = (state.rect_chat.top()..state.rect_chat.bottom())
+        .map(|y| (state.rect_chat.left()..state.rect_chat.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(chat_txt.contains("(926.0 KB)"), "sent chat attachment badge clipped size suffix: {:?}", chat_txt);
+    assert!(chat_txt.contains('…') && chat_txt.contains(".png"), "long filename should middle-truncate: {:?}", chat_txt);
+    // Right border of member rail immediately next to chat must remain │
+    assert_eq!(buf[(state.rect_members.left(), state.rect_chat.top() + 1)].symbol(), "│");
+}

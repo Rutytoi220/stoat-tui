@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Widget};
 
 pub const PROFILE_ITEM_COUNT: usize = 8;
-pub const SETTINGS_ITEM_COUNT: usize = 9;
+pub const SETTINGS_ITEM_COUNT: usize = 10;
 
 pub struct SettingsModal<'a> {
     state: &'a AppState,
@@ -247,6 +247,28 @@ impl<'a> Widget for SettingsModal<'a> {
                                 "(built-in • e.g. yazi --chooser-file {chooser})".to_string()
                             }
                         })
+                },
+                Color::Cyan,
+            ),
+            (
+                if borderless { "PkSusp".into() } else { "External Picker Suspend".into() },
+                match self.state.config.file_picker_suspend {
+                    Some(true) => "[ON (TUI)]".into(),
+                    Some(false) => "[OFF (Windowed)]".into(),
+                    None => {
+                        let auto_sus = self
+                            .state
+                            .config
+                            .file_picker
+                            .as_deref()
+                            .map(|c| crate::picker::should_suspend_for_picker(c, None))
+                            .unwrap_or(true);
+                        if auto_sus {
+                            "[AUTO: ON]".into()
+                        } else {
+                            "[AUTO: OFF]".into()
+                        }
+                    }
                 },
                 Color::Cyan,
             ),

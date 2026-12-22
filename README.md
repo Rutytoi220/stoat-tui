@@ -1,8 +1,8 @@
 # stoat-tui
 
-A Rust terminal client for [Stoat](https://stoat.chat) (and self-hosted Stoat/Revolt servers).
+An **unofficial** third-party Rust terminal client for [Stoat](https://stoat.chat) (and self-hosted Stoat/Revolt servers). It is not officially endorsed by Stoat; use at your own risk.
 
-Supports multiple accounts/instances at once, inline images/avatars (Kitty, Ghostty, WezTerm, Sixel, halfblocks), voice calls via LiveKit, and Wayland screen sharing.
+Supports multiple accounts/instances at once, 2FA login, inline images/avatars (Kitty, Ghostty, WezTerm, Sixel, halfblocks), voice calls via LiveKit, Wayland screen sharing, clipboard image paste, and configurable file pickers.
 
 ## Install
 

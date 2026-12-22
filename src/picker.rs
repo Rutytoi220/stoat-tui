@@ -123,6 +123,31 @@ pub fn parse_file_picker_command(template: &str, chooser_path: &Path) -> Result<
     Err("file_picker must include {chooser} (e.g. yazi --chooser-file {chooser})".to_string())
 }
 
+/// Determines whether `stoat-tui` should suspend the TTY (leave alt-screen/raw mode)
+/// for the configured `file_picker`. When `explicit` is `None`, terminal/GUI wrappers
+/// (`kitty`, `foot`, `alacritty`, `wezterm`, `ghostty`, `zenity`, `kdialog`, `yad`)
+/// default to `false` (non-suspending background spawn), while direct TUI pickers
+/// (`yazi`, `lf`, `ranger`, `nnn`, etc.) default to `true`.
+pub fn should_suspend_for_picker(command_template: &str, explicit: Option<bool>) -> bool {
+    if let Some(val) = explicit {
+        return val;
+    }
+    let dummy = Path::new("/tmp/chooser");
+    let first = parse_file_picker_command(command_template, dummy)
+        .ok()
+        .and_then(|argv| argv.into_iter().next())
+        .unwrap_or_default();
+    let bin = Path::new(&first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first.as_str())
+        .to_ascii_lowercase();
+    !matches!(
+        bin.as_str(),
+        "kitty" | "foot" | "alacritty" | "wezterm" | "ghostty" | "zenity" | "kdialog" | "yad"
+    )
+}
+
 /// Creates a unique temp file with `0600` permissions on Unix.
 pub fn create_secure_temp_file(prefix: &str, ext: &str) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir();

@@ -368,7 +368,8 @@ impl Drop for TerminalRestoreGuard {
             crossterm::cursor::Hide
         );
         // Delete any Kitty graphics placements left behind by the child picker (e.g. yazi)
-        let _ = io::Write::write_all(&mut out, b"\x1b_Ga=d,d=A;\x1b\\");
+        // and wipe stale terminal cells so Ratatui's next clear()+draw() repaints every pane.
+        let _ = io::Write::write_all(&mut out, b"\x1b_Ga=d,d=A;\x1b\\\x1b[2J\x1b[H");
         let _ = io::Write::flush(&mut out);
     }
 }

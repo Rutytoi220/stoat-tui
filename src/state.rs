@@ -233,6 +233,7 @@ pub struct AppState {
     pub show_channels_rail: bool,
     pub needs_full_redraw: bool,
     pub pending_external_picker: Option<PendingExternalPicker>,
+    pub external_picker_running: bool,
     pub staged_temp_files: Vec<std::path::PathBuf>,
 
     pub show_login_modal: bool,
@@ -439,6 +440,7 @@ impl AppState {
             show_channels_rail: true,
             needs_full_redraw: false,
             pending_external_picker: None,
+            external_picker_running: false,
             staged_temp_files: Vec::new(),
 
             show_login_modal: show_login,
