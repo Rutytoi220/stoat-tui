@@ -293,6 +293,10 @@ async fn main() -> Result<()> {
                 let _ = handle.await;
             }
             let selected_res = run_external_file_picker(&mut terminal, &picker_req.command_template);
+            // Reset cached image placements so Kitty graphics re-transmit cleanly after yazi exits
+            if let Some(ref mut cache) = app.state.image_cache {
+                cache.reset_placements();
+            }
             stdin_reader_handle = Some(EventHandler::spawn_stdin_reader(tx.clone()));
             app.state.needs_full_redraw = true;
             match selected_res {
@@ -312,6 +316,11 @@ async fn main() -> Result<()> {
                     app.state.set_status(format!("File picker error: {}", err));
                 }
             }
+            // Immediately wipe diff buffer and repaint every pane cleanly
+            app.state.needs_full_redraw = false;
+            let _ = terminal.clear();
+            terminal.draw(|f| ui::render(f, &mut app.state))?;
+            continue;
         }
         if !app.state.should_quit {
             if app.state.needs_full_redraw {
@@ -339,12 +348,18 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn clear_kitty_graphics() {
+    let mut out = io::stdout();
+    let _ = io::Write::write_all(&mut out, b"\x1b_Ga=d,d=A;\x1b\\");
+    let _ = io::Write::flush(&mut out);
+}
+
 struct TerminalRestoreGuard;
 
 impl Drop for TerminalRestoreGuard {
     fn drop(&mut self) {
-        let _ = enable_raw_mode();
         let mut out = io::stdout();
+        let _ = enable_raw_mode();
         let _ = execute!(
             out,
             EnterAlternateScreen,
@@ -352,6 +367,8 @@ impl Drop for TerminalRestoreGuard {
             EnableBracketedPaste,
             crossterm::cursor::Hide
         );
+        // Delete any Kitty graphics placements left behind by the child picker (e.g. yazi)
+        let _ = io::Write::write_all(&mut out, b"\x1b_Ga=d,d=A;\x1b\\");
         let _ = io::Write::flush(&mut out);
     }
 }
@@ -371,14 +388,16 @@ fn run_external_file_picker<W: io::Write>(
         }
     };
 
-    let _ = disable_raw_mode();
+    // 1. Delete active Kitty graphics placements before leaving alternate screen
+    clear_kitty_graphics();
     let _ = execute!(
         terminal.backend_mut(),
-        LeaveAlternateScreen,
         DisableMouseCapture,
         DisableBracketedPaste,
-        Show
+        Show,
+        LeaveAlternateScreen
     );
+    let _ = disable_raw_mode();
     let _ = io::Write::flush(&mut io::stdout());
 
     let _restore_guard = TerminalRestoreGuard;

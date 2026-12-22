@@ -68,6 +68,7 @@ pub struct PendingExternalPicker {
 pub struct PendingAttachment {
     pub id: String,
     pub filename: String,
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

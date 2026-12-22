@@ -187,4 +187,12 @@ impl ImageCache {
         self.pending_fetches.retain(|k| !matches(k));
         self.failed_cooldowns.retain(|k, _| !matches(k));
     }
+
+    /// Invalidates cached image placements/protocols after an external TUI picker
+    /// deletes Kitty graphics so images re-transmit cleanly on the next redraw.
+    pub fn reset_placements(&mut self) {
+        self.protocols.clear();
+        self.lru_order.clear();
+        self.pending_fetches.clear();
+    }
 }

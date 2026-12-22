@@ -4,6 +4,86 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
+use unicode_width::UnicodeWidthStr;
+
+/// Middle-truncates a filename to fit within `max_chars` while keeping the extension visible.
+pub fn truncate_filename_middle(name: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max_chars {
+        return name.to_string();
+    }
+    if max_chars <= 3 {
+        return "…".repeat(max_chars.min(1));
+    }
+    let ext_chars = match name.rfind('.') {
+        Some(dot) if dot > 0 && name.len() - dot <= 6 => name[dot..].chars().count(),
+        _ => 0,
+    };
+    let tail_len = ext_chars.max(4).min(max_chars.saturating_sub(2));
+    let head_len = max_chars.saturating_sub(tail_len + 1);
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{}…{}", head, tail)
+}
+
+/// Formats pending attachments into a single chip line that never exceeds `max_width`
+/// and preserves trailing file-size suffixes like `(926 KB)` without clipping.
+pub fn format_attachment_chip_line(attachments: &[crate::state::PendingAttachment], max_width: usize) -> String {
+    if attachments.is_empty() || max_width == 0 {
+        return String::new();
+    }
+    let prefix = "📎 ";
+    let prefix_w = UnicodeWidthStr::width(prefix);
+    let avail = max_width.saturating_sub(prefix_w);
+    if avail == 0 {
+        return "📎".to_string();
+    }
+
+    if attachments.len() == 1 {
+        let att = &attachments[0];
+        let size_suffix = match att.size_bytes {
+            Some(b) => format!(" ({})", format_bytes_short(b)),
+            None => String::new(),
+        };
+        let suffix_w = size_suffix.chars().count();
+        let name_budget = avail.saturating_sub(suffix_w);
+        if name_budget == 0 {
+            return format!("{}{}", prefix, size_suffix.trim_start());
+        }
+        let trunc_name = truncate_filename_middle(&att.filename, name_budget);
+        return format!("{}{}{}", prefix, trunc_name, size_suffix);
+    }
+
+    let mut joined = String::new();
+    for (idx, att) in attachments.iter().enumerate() {
+        let piece = if idx > 0 {
+            format!(", {}", att.filename)
+        } else {
+            att.filename.clone()
+        };
+        if joined.chars().count() + piece.chars().count() <= avail {
+            joined.push_str(&piece);
+        } else {
+            let rem = attachments.len() - idx;
+            let more = format!(" (+{} more)", rem);
+            let keep = avail.saturating_sub(more.chars().count());
+            let head: String = joined.chars().take(keep).collect();
+            return format!("{}{}{}", prefix, head.trim_end_matches([',', ' ']), more);
+        }
+    }
+    format!("{}{}", prefix, joined)
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
 pub struct MessageInput<'a> {
     state: &'a AppState,
 }
@@ -116,17 +196,19 @@ impl<'a> Widget for MessageInput<'a> {
         let mut input_y = inner.top();
 
         if has_attachments && inner.height >= 2 {
-            let mut chip_str = String::from("📎 ");
-            for (idx, att) in self.state.pending_attachments.iter().enumerate() {
-                if idx > 0 {
-                    chip_str.push_str(", ");
-                }
-                chip_str.push_str(&att.filename);
-            }
+            // Reserve 1 cell of right padding so text/sizes never collide with │ border
+            let chip_max_w = inner.width.saturating_sub(1) as usize;
+            let chip_str = format_attachment_chip_line(&self.state.pending_attachments, chip_max_w);
+            let chip_area = Rect {
+                x: inner.left(),
+                y: input_y,
+                width: inner.width.saturating_sub(1),
+                height: 1,
+            };
             crate::ui::write_str(
                 buf,
-                inner,
-                inner.left(),
+                chip_area,
+                chip_area.left(),
                 input_y,
                 &chip_str,
                 ratatui::style::Style::default().fg(Color::Rgb(100, 200, 255)),

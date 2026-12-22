@@ -1182,7 +1182,7 @@ impl App {
             }
             AppEvent::AttachmentUploaded { id, filename } => {
                 self.state.set_status(format!("📎 Attached {}", filename));
-                self.state.pending_attachments.push(crate::state::PendingAttachment { id, filename });
+                self.state.pending_attachments.push(crate::state::PendingAttachment { id, filename, size_bytes: None });
             }
             AppEvent::AttachmentUploadFailed(err) => {
                 self.state.set_status(format!("❌ Upload failed: {}", err));

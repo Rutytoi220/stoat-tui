@@ -955,6 +955,7 @@ async fn test_pending_attachment_and_clear_shortcuts() {
     app.state.pending_attachments.push(PendingAttachment {
         id: "att_02J_TEST".to_string(),
         filename: "photo.jpg".to_string(),
+        size_bytes: None,
     });
     let esc_key = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     app.handle_event(AppEvent::Key(esc_key)).await;
@@ -6065,4 +6066,124 @@ fn test_image_cache_failed_cooldown_and_account_clear() {
     cache.clear_pending_for_account("primary");
     assert!(!cache.is_pending(&k1));
     assert!(cache.is_pending(&k2));
+}
+
+#[test]
+fn test_attachment_chip_middle_truncates_and_preserves_size_before_border() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::state::{AppState, PendingAttachment};
+    use stoat_tui::ui::components::input::format_attachment_chip_line;
+
+    let att = vec![PendingAttachment {
+        id: "att_big".to_string(),
+        filename: "Screenshot_2026-12-22_11:37:15.png".to_string(),
+        size_bytes: Some(926 * 1024),
+    }];
+    let line = format_attachment_chip_line(&att, 34);
+    assert!(line.contains("(926 KB)"), "size suffix must stay intact: {:?}", line);
+    assert!(line.contains(".png"), "extension must stay visible: {:?}", line);
+    assert!(line.contains('…'), "long filename should middle-truncate: {:?}", line);
+    assert!(unicode_width::UnicodeWidthStr::width(line.as_str()) <= 34);
+
+    // Render full workspace with pending attachment & verify right │ border is never overwritten
+    let mut cfg = Config::default();
+    cfg.transparent_bg = true;
+    let mut state = AppState::new(cfg);
+    state.show_login_modal = false;
+    state.show_member_rail = true;
+    state.pending_attachments = att;
+
+    let backend = TestBackend::new(96, 22);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+
+    let inp = state.rect_input;
+    let chip_row_y = inp.top() + 1;
+    assert_eq!(buf[(inp.right() - 1, chip_row_y)].symbol(), "│", "right border must remain intact");
+    assert_eq!(buf[(inp.right() - 2, chip_row_y)].symbol(), " ", "keep 1-cell padding before │ border");
+    let chip_row: String = (inp.left()..inp.right()).map(|x| buf[(x, chip_row_y)].symbol()).collect();
+    assert!(chip_row.contains("(926 KB)"), "rendered chip row lost size suffix: {:?}", chip_row);
+}
+
+#[test]
+fn test_post_picker_reset_placements_and_full_redraw_keeps_all_panes() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Channel, Member, MemberId, Presence, Server, User, UserStatus};
+    use stoat_tui::state::{ActiveRail, AppState};
+
+    let mut cfg = Config::default();
+    cfg.transparent_bg = true;
+    let mut state = AppState::new(cfg);
+    state.show_login_modal = false;
+    state.show_member_rail = true;
+    state.servers.push(Server {
+        id: "srv_1".to_string(),
+        name: "MyServer".to_string(),
+        channels: vec!["ch_1".to_string()],
+        ..Default::default()
+    });
+    state.channels.insert(
+        "ch_1".to_string(),
+        Channel {
+            id: "ch_1".to_string(),
+            channel_type: "TextChannel".to_string(),
+            name: Some("general".to_string()),
+            server: Some("srv_1".to_string()),
+            ..Default::default()
+        },
+    );
+    state.users.insert(
+        "u_1".to_string(),
+        User {
+            id: "u_1".to_string(),
+            username: "Alice".to_string(),
+            status: Some(UserStatus {
+                presence: Some(Presence::Online),
+                text: None,
+            }),
+            ..Default::default()
+        },
+    );
+    state.members.insert(
+        "srv_1".to_string(),
+        vec![Member {
+            id: MemberId {
+                server: "srv_1".to_string(),
+                user: "u_1".to_string(),
+            },
+            nickname: None,
+            roles: Some(Vec::new()),
+            joined_at: None,
+            avatar: None,
+        }],
+    );
+    state.active_rail = ActiveRail::Server("srv_1".to_string());
+    state.active_server_id = Some("srv_1".to_string());
+    state.active_channel_id = Some("ch_1".to_string());
+    state.current_user = state.users.get("u_1").cloned();
+
+    // Simulate post-picker placement reset + clear + full redraw
+    if let Some(ref mut cache) = state.image_cache {
+        cache.mark_pending("avatar:primary:u_1:default".to_string());
+        cache.reset_placements();
+        assert!(!cache.is_pending("avatar:primary:u_1:default"));
+    }
+
+    let backend = TestBackend::new(110, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.clear().unwrap();
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+
+    let all: String = (0..24)
+        .map(|y| (0..110).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all.contains("MyServer"), "server/channel header must render after picker reset");
+    assert!(all.contains("general"), "chat header must render after picker reset");
+    assert!(all.contains("MEMBERS (1"), "members rail must render after picker reset");
+    assert!(all.contains("@Alice"), "footer user must render after picker reset");
 }
