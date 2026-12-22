@@ -1201,7 +1201,7 @@ async fn test_autumn_url_resolved_event_and_sidebar_pfp_enqueue() {
 
     // After render, image_fetch_tx should have marked server_icon_srv_1 as pending
     let cache = app.state.image_cache.as_ref().unwrap();
-    assert!(cache.is_pending("server_icon_srv_1"));
+    assert!(cache.is_pending("server_icon:primary:srv_1"));
 }
 
 #[test]
@@ -4797,6 +4797,87 @@ async fn test_issue2_members_emojis_saved_notes_order_and_transparent_modals() {
         .expect("dm rect");
     assert_eq!(saved_rect.top(), 0, "Saved Notes must be above DIRECT MESSAGES header");
     assert_eq!(dm_rect.top(), 3, "DM peer must sit below Saved Notes + header + divider");
+}
+
+#[tokio::test]
+async fn test_milestone1_live_routing_cdn_keys_call_exclusivity_and_f2_accounts_modal() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::app::{AccountHandle, BackendCommand};
+    use stoat_tui::config::{AccountId, Config};
+    use stoat_tui::state::{AppState, GatewayStatus};
+    use stoat_tui::ui;
+    use stoat_tui::voice::ActiveCallState;
+
+    let multi_toml = r#"
+        [[accounts]]
+        id = "alpha-node"
+        label = "alpha-node"
+        api_url = "https://alpha-node.example.ts.net/api"
+        cdn_url = "https://alpha-node.example.ts.net/autumn"
+        token = "tok_a"
+
+        [[accounts]]
+        id = "primary"
+        label = "stoat.chat"
+        api_url = "https://api.stoat.chat"
+        cdn_url = "https://cdn.stoatusercontent.com"
+        token = "tok_p"
+    "#;
+    let cfg: Config = toml::from_str(multi_toml).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+
+    // 1. Outbound command routing strictly hits the target AccountId handle
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_p, mut rx_p) = tokio::sync::mpsc::unbounded_channel();
+    app.account_handles.insert(
+        AccountId("alpha-node".into()),
+        AccountHandle { account_id: AccountId("alpha-node".into()), cmd_tx: tx_a },
+    );
+    app.account_handles.insert(
+        AccountId("primary".into()),
+        AccountHandle { account_id: AccountId("primary".into()), cmd_tx: tx_p },
+    );
+    assert!(app.dispatch_backend_command(
+        &AccountId("alpha-node".into()),
+        BackendCommand::SendMessage { channel_id: "ch1".into(), content: "hi alpha".into() },
+    ));
+    assert!(matches!(rx_a.try_recv(), Ok(BackendCommand::SendMessage { ref content, .. }) if content == "hi alpha"));
+    assert!(rx_p.try_recv().is_err());
+
+    // 2. Per-account CDN URLs and ImageCache keys stay completely isolated
+    let url_a = app.state.attachment_image_url_in_account("alpha-node", "file123");
+    let url_p = app.state.attachment_image_url_in_account("primary", "file123");
+    assert_eq!(url_a, "https://alpha-node.example.ts.net/autumn/attachments/file123?max_side=800");
+    assert_eq!(url_p, "https://cdn.stoatusercontent.com/attachments/file123?max_side=800");
+    assert_ne!(
+        AppState::scoped_image_key("alpha-node", "attachment", "file123"),
+        AppState::scoped_image_key("primary", "attachment", "file123")
+    );
+
+    // 3. Switching active_call from account A to account B cleanly tears down A without panicking
+    let mut call_a = ActiveCallState::new("ch_a".into());
+    call_a.account_id = "alpha-node".into();
+    app.state.active_call = Some(call_a);
+    app.state.channel_accounts.insert("ch_b".into(), "primary".into());
+    app.state.active_channel_id = Some("ch_b".into());
+    app.toggle_call().await;
+    let new_call = app.state.active_call.as_ref().expect("Call B should be active");
+    assert_eq!(new_call.channel_id, "ch_b");
+    assert_eq!(new_call.account_id, "primary");
+
+    // 4. F2 Account modal renders multiple configured accounts and connection states
+    app.state.show_login_modal = true;
+    app.state.account_gateway_statuses.insert("alpha-node".into(), GatewayStatus::Connected { latency_ms: 14 });
+    app.state.account_gateway_statuses.insert("primary".into(), GatewayStatus::Disconnected("offline".into()));
+    let mut term = Terminal::new(TestBackend::new(100, 34)).unwrap();
+    term.draw(|f| ui::render(f, &mut app.state)).unwrap();
+    let buf_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(buf_text.contains("Configured Accounts:"), "Missing accounts header in F2 modal");
+    assert!(buf_text.contains("alpha-node") && buf_text.contains("Online (14ms)"), "Missing alpha-node status");
+    assert!(buf_text.contains("stoat.chat") && buf_text.contains("Offline"), "Missing primary status");
 }
 
 #[tokio::test]

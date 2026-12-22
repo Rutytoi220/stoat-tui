@@ -329,8 +329,9 @@ impl<'a> Widget for ChatFeed<'a> {
                         || name.ends_with(".gif");
 
                     if is_image {
-                        let key = format!("attachment_{}", att.id);
-                        let url = self.state.attachment_image_url(&att.id);
+                        let msg_acc = self.state.account_for_channel(&msg.channel).to_string();
+                        let key = crate::state::AppState::scoped_image_key(&msg_acc, "attachment", &att.id);
+                        let url = self.state.attachment_image_url_in_account(&msg_acc, &att.id);
                         let mut is_cached = false;
                         if let Some(ref mut cache) = self.state.image_cache {
                             if cache.contains(&key) {

@@ -199,7 +199,8 @@ impl<'a> Widget for ServersRail<'a> {
                             width: icon_w,
                             height: 1,
                         };
-                        let key = format!("server_icon_{}", server.id);
+                        let srv_acc = self.state.account_for_server(&server.id);
+                        let key = crate::state::AppState::scoped_image_key(srv_acc, "server_icon", &server.id);
                         self.state.deferred_image_renders.push((icon_rect, key.clone()));
                         self.state.request_image(key, icon_url);
                     }

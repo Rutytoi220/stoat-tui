@@ -865,6 +865,13 @@ impl AppState {
     }
 
     pub fn autumn_url_for_account(&self, account_id: &str) -> String {
+        if let Some(acc) = self.config.accounts.iter().find(|a| a.id == account_id) {
+            if let Some(ref cdn) = acc.cdn_url {
+                if !cdn.trim().is_empty() {
+                    return cdn.trim().trim_end_matches('/').to_string();
+                }
+            }
+        }
         if let Some(u) = self.account_autumn_urls.get(account_id) {
             if !u.trim().is_empty() {
                 return u.clone();
@@ -1701,7 +1708,11 @@ impl AppState {
 
     pub fn attachment_image_url(&self, file_id: &str) -> String {
         let acc = self.account_for_active_channel();
-        let autumn_binding = self.autumn_url_for_account(acc);
+        self.attachment_image_url_in_account(acc, file_id)
+    }
+
+    pub fn attachment_image_url_in_account(&self, account_id: &str, file_id: &str) -> String {
+        let autumn_binding = self.autumn_url_for_account(account_id);
         let autumn = autumn_binding.trim_end_matches('/');
         format!("{}/attachments/{}?max_side=800", autumn, file_id)
     }

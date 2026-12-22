@@ -4234,12 +4234,29 @@ impl App {
         self.state.set_status("Select a camera source");
     }
 
+    /// Dispatches an outbound command strictly to the target account's worker handle.
+    pub fn dispatch_backend_command(&self, account_id: &AccountId, cmd: BackendCommand) -> bool {
+        if let Some(handle) = self.account_handles.get(account_id) {
+            handle.cmd_tx.send(cmd).is_ok()
+        } else {
+            false
+        }
+    }
+
     pub async fn toggle_call(&mut self) {
-        if self.state.active_call.is_some() {
+        let active_target = self.state.active_channel_id.clone();
+        if let Some(existing_cid) = self.state.active_call.as_ref().map(|c| c.channel_id.clone()) {
+            let switching_to_other = active_target
+                .as_deref()
+                .map(|cid| cid != existing_cid)
+                .unwrap_or(false);
             crate::voice::sounds::play_leave_sound();
             self.disconnect_active_call(false).await;
-            self.state.set_status("Disconnected from call");
-            return;
+            if !switching_to_other {
+                self.state.set_status("Disconnected from call");
+                return;
+            }
+            self.state.set_status("Switching call...");
         }
 
         let channel_id = match &self.state.active_channel_id {

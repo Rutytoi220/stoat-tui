@@ -732,5 +732,44 @@ impl<'a> Widget for LoginModal<'a> {
                 }
             }
         }
+
+        // In multi-account mode, list configured accounts with accent color dot & connection status
+        if !is_totp && self.state.config.accounts.len() > 1 && cur_y + 1 < inner.bottom() {
+            cur_y += 1;
+            if cur_y < inner.bottom() {
+                crate::ui::write_str(
+                    buf,
+                    inner,
+                    start_x,
+                    cur_y,
+                    "Configured Accounts:",
+                    Style::default().fg(theme.muted).add_modifier(Modifier::BOLD),
+                );
+                cur_y += 1;
+            }
+            for acc in &self.state.config.accounts {
+                if cur_y >= inner.bottom() {
+                    break;
+                }
+                let dot_color = self.state.account_accent_color(&acc.id);
+                let status_label = match self.state.account_gateway_statuses.get(&acc.id) {
+                    Some(crate::state::GatewayStatus::Connected { latency_ms }) => format!("Online ({}ms)", latency_ms),
+                    Some(crate::state::GatewayStatus::Connecting) => "Connecting".to_string(),
+                    Some(crate::state::GatewayStatus::Disconnected(_)) => "Offline".to_string(),
+                    None => "Idle".to_string(),
+                };
+                let label = if acc.label.trim().is_empty() { acc.id.as_str() } else { acc.label.as_str() };
+                crate::ui::put_cell(buf, inner, start_x, cur_y, '●', Style::default().fg(dot_color));
+                crate::ui::write_str(
+                    buf,
+                    inner,
+                    start_x + 2,
+                    cur_y,
+                    &format!("{} — {}", label, status_label),
+                    Style::default().fg(theme.text),
+                );
+                cur_y += 1;
+            }
+        }
     }
 }
