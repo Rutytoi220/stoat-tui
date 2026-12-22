@@ -1177,7 +1177,7 @@ impl App {
             }
             AppEvent::ImageFetchFailed { key } => {
                 if let Some(ref mut cache) = self.state.image_cache {
-                    cache.clear_pending(&key);
+                    cache.mark_failed_cooldown(&key);
                 }
             }
             AppEvent::AttachmentUploaded { id, filename } => {
@@ -3098,10 +3098,14 @@ impl App {
                 KeyCode::Esc => {
                     if !self.state.pending_attachments.is_empty() {
                         self.state.pending_attachments.clear();
+                        self.cleanup_staged_temp_files();
                         self.state.set_status("Cleared pending attachments");
                     } else {
                         self.state.focus = Focus::Chat;
                     }
+                }
+                KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.paste_clipboard_image();
                 }
                 KeyCode::Enter => {
                     let content = self.state.input_clear();
@@ -3864,6 +3868,23 @@ impl App {
     pub fn open_image_upload(&mut self) {
         let acc_id = self.state.account_for_active_channel().to_string();
         let autumn_url = self.state.autumn_url_for_account(&acc_id).to_string();
+
+        if let Some(cmd) = self
+            .state
+            .config
+            .file_picker
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.state.pending_external_picker = Some(crate::state::PendingExternalPicker {
+                command_template: cmd.to_string(),
+                account_id: acc_id,
+                autumn_url,
+            });
+            return;
+        }
+
         let api = self.client_for_account_arc(&acc_id);
         let tx = self.event_tx.clone();
 
@@ -3906,6 +3927,146 @@ impl App {
                 }
             }
         });
+    }
+
+    pub fn upload_files_for_account(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        account_id: String,
+        autumn_url: String,
+        temp_cleanup_paths: Vec<std::path::PathBuf>,
+    ) {
+        if paths.is_empty() {
+            for tp in temp_cleanup_paths {
+                let _ = std::fs::remove_file(tp);
+            }
+            return;
+        }
+
+        let max_files: usize = 5;
+        let remaining = max_files.saturating_sub(self.state.pending_attachments.len());
+        if remaining == 0 {
+            for tp in temp_cleanup_paths {
+                let _ = std::fs::remove_file(tp);
+            }
+            self.state.set_status("Attachment limit reached (max 5)");
+            return;
+        }
+
+        let api = self.client_for_account_arc(&account_id);
+        let tx = self.event_tx.clone();
+        let selected: Vec<_> = paths.into_iter().take(remaining).collect();
+        self.state.set_status(format!("Uploading {} file(s)...", selected.len()));
+
+        for path in selected {
+            let should_delete = temp_cleanup_paths.contains(&path);
+            let filename = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or("attachment")
+                .to_string();
+            let api_c = api.clone();
+            let autumn_c = autumn_url.clone();
+            let tx_c = tx.clone();
+
+            tokio::spawn(async move {
+                let bytes = match tokio::fs::read(&path).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if should_delete {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        let _ = tx_c
+                            .send(AppEvent::AttachmentUploadFailed(format!(
+                                "Failed to read {}: {}",
+                                filename, e
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+                if let Err(e) = crate::picker::validate_clipboard_image_bytes(&bytes) {
+                    if should_delete {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    let _ = tx_c.send(AppEvent::AttachmentUploadFailed(e)).await;
+                    return;
+                }
+                let client = api_c.lock().await;
+                let res = client
+                    .upload_autumn_attachment(&autumn_c, filename.clone(), bytes)
+                    .await;
+                if should_delete {
+                    let _ = std::fs::remove_file(&path);
+                }
+                match res {
+                    Ok(id) => {
+                        let _ = tx_c
+                            .send(AppEvent::AttachmentUploaded { id, filename })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = tx_c
+                            .send(AppEvent::AttachmentUploadFailed(e.to_string()))
+                            .await;
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn paste_clipboard_image(&mut self) {
+        let acc_id = self.state.account_for_active_channel().to_string();
+        let autumn_url = self.state.autumn_url_for_account(&acc_id).to_string();
+        let api = self.client_for_account_arc(&acc_id);
+        let tx = self.event_tx.clone();
+
+        self.state.set_status("Reading clipboard image...");
+        tokio::task::spawn_blocking(move || {
+            match crate::picker::read_clipboard_image_to_temp() {
+                Ok((path, filename)) => {
+                    let bytes = match std::fs::read(&path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&path);
+                            let _ = tx.blocking_send(AppEvent::AttachmentUploadFailed(format!(
+                                "Failed to read pasted image: {}",
+                                e
+                            )));
+                            return;
+                        }
+                    };
+                    tokio::spawn(async move {
+                        let client = api.lock().await;
+                        let res = client
+                            .upload_autumn_attachment(&autumn_url, filename.clone(), bytes)
+                            .await;
+                        let _ = std::fs::remove_file(&path);
+                        match res {
+                            Ok(id) => {
+                                let _ = tx
+                                    .send(AppEvent::AttachmentUploaded { id, filename })
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(AppEvent::AttachmentUploadFailed(e.to_string()))
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                Err(msg) => {
+                    let _ = tx.blocking_send(AppEvent::AttachmentUploadFailed(msg));
+                }
+            }
+        });
+    }
+
+    pub fn cleanup_staged_temp_files(&mut self) {
+        for path in self.state.staged_temp_files.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     async fn send_message(&mut self, content: String) {
@@ -4486,6 +4647,7 @@ impl App {
     }
 
     pub async fn shutdown(&mut self) {
+        self.cleanup_staged_temp_files();
         self.disconnect_active_call(true).await;
     }
 
@@ -5240,6 +5402,23 @@ impl App {
         let val = self.state.settings_input_buffer.clone();
         self.state.settings_input_buffer.clear();
 
+        if target == SettingsEditTarget::FilePicker {
+            let trimmed = val.trim().to_string();
+            self.state.config.file_picker = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.clone())
+            };
+            let _ = self.state.config.save();
+            self.state.settings_editing_field = None;
+            self.state.settings_profile_status = Some(if trimmed.is_empty() {
+                "File picker reset to built-in".to_string()
+            } else {
+                format!("Saved file picker: {}", trimmed)
+            });
+            return;
+        }
+
         if target == SettingsEditTarget::Username {
             let trimmed = val.trim().to_string();
             if trimmed.is_empty() {
@@ -5489,8 +5668,17 @@ impl App {
             7 => {
                 self.logout_current_session();
             }
-            n if n >= 8 => {
-                let acc_idx = n - 8;
+            8 => {
+                self.state.settings_editing_field = Some(SettingsEditTarget::FilePicker);
+                self.state.settings_input_buffer = self
+                    .state
+                    .config
+                    .file_picker
+                    .clone()
+                    .unwrap_or_default();
+            }
+            n if n >= 9 => {
+                let acc_idx = n - 9;
                 if let Some(acc) = self.state.config.accounts.get(acc_idx).cloned() {
                     self.remove_account_by_id(&acc.id);
                 }

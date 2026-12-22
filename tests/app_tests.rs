@@ -5852,13 +5852,12 @@ async fn test_primary_autumn_url_recovery_clears_only_account_pending_and_requeu
     // Drain initial pre-resolution request
     let _ = img_rx.try_recv();
 
-    // ImageFetchFailed clears only the failed key
+    // ImageFetchFailed moves the failed key into cooldown (prevents tight 404 retry loops)
     app.handle_event(AppEvent::ImageFetchFailed { key: primary_key.clone() }).await;
-    assert!(!app.state.image_cache.as_ref().unwrap().is_pending(&primary_key));
+    assert!(app.state.image_cache.as_ref().unwrap().is_pending(&primary_key));
     assert!(app.state.image_cache.as_ref().unwrap().is_pending(&other_key));
 
-    // Re-mark primary pending, then resolve primary Autumn URL -> clears ONLY primary pending
-    app.state.image_cache.as_mut().unwrap().mark_pending(primary_key.clone());
+    // Resolve primary Autumn URL -> clears ONLY primary pending/cooldown
     app.handle_event(AppEvent::AccountScoped {
         account_id: "primary".to_string(),
         event: Box::new(AppEvent::AutumnUrlResolved("https://cdn.stoatusercontent.com".to_string())),
@@ -5940,4 +5939,103 @@ async fn test_mfa_modal_deduplicates_title_error_and_validates_6_digits() {
         1,
         "2FA error must appear only once inside modal"
     );
+}
+
+#[test]
+fn test_file_picker_command_parsing_chooser_output_and_clipboard_mime() {
+    use std::path::Path;
+    use stoat_tui::picker::{
+        extension_for_mime, parse_chooser_output, parse_file_picker_command,
+        pick_preferred_image_mime, validate_clipboard_image_bytes, MAX_CLIPBOARD_IMAGE_BYTES,
+    };
+
+    let chooser = Path::new("/tmp/my chooser dir/stoat-chooser.txt");
+    let argv = parse_file_picker_command("yazi --chooser-file {chooser}", chooser).unwrap();
+    assert_eq!(
+        argv,
+        vec![
+            "yazi".to_string(),
+            "--chooser-file".to_string(),
+            "/tmp/my chooser dir/stoat-chooser.txt".to_string(),
+        ]
+    );
+
+    // Embedded {chooser} inside quoted flag stays in one token (no shell expansion)
+    let argv_eq = parse_file_picker_command("picker --out={chooser} '$(echo nope)'", chooser).unwrap();
+    assert_eq!(argv_eq.len(), 3);
+    assert_eq!(argv_eq[1], "--out=/tmp/my chooser dir/stoat-chooser.txt");
+    assert_eq!(argv_eq[2], "$(echo nope)");
+
+    assert!(parse_file_picker_command("   ", chooser).is_err());
+    assert!(parse_file_picker_command("yazi \"unterminated", chooser).is_err());
+
+    // Empty chooser output = silent cancel
+    assert!(parse_chooser_output("   \n\n  ").is_empty());
+
+    // Valid chooser output keeps existing regular files and skips missing/blank lines
+    let f1 = stoat_tui::picker::create_secure_temp_file("stoat-test-pick", "png").unwrap();
+    let f2 = stoat_tui::picker::create_secure_temp_file("stoat-test-pick", "jpg").unwrap();
+    let content = format!("\n  {}\n/nonexistent/path/nope.png\n{}\n", f1.display(), f2.display());
+    let parsed = parse_chooser_output(&content);
+    let _ = std::fs::remove_file(&f1);
+    let _ = std::fs::remove_file(&f2);
+    assert_eq!(parsed, vec![f1, f2]);
+
+    // Clipboard MIME preference (wl-paste --list-types & xclip TARGETS)
+    assert_eq!(
+        pick_preferred_image_mime("text/plain\nimage/jpeg\nimage/png\n"),
+        Some("image/png")
+    );
+    assert_eq!(
+        pick_preferred_image_mime("TARGETS\nimage/webp\nimage/gif\n"),
+        Some("image/webp")
+    );
+    assert_eq!(pick_preferred_image_mime("text/plain\nUTF8_STRING\n"), None);
+    assert_eq!(extension_for_mime("image/jpeg"), "jpg");
+    assert_eq!(extension_for_mime("image/png"), "png");
+
+    // Empty and oversized payload guards
+    assert!(validate_clipboard_image_bytes(&[]).is_err());
+    assert!(validate_clipboard_image_bytes(&[1, 2, 3, 4]).is_ok());
+    let big = vec![0u8; MAX_CLIPBOARD_IMAGE_BYTES + 1];
+    assert!(validate_clipboard_image_bytes(&big).is_err());
+}
+
+#[test]
+fn test_config_file_picker_roundtrip_preserves_other_fields() {
+    let (mut cfg, _guard) = isolated_config(None);
+    cfg.transparent_bg = true;
+    cfg.transparent_modals = true;
+    cfg.theme.primary = "#112233".to_string();
+    cfg.file_picker = Some("yazi --chooser-file {chooser}".to_string());
+    cfg.upsert_account("https://chat.example.com/api".to_string(), "tok_test_1".to_string(), false, false);
+    cfg.save().unwrap();
+
+    let path = cfg.custom_path.clone().unwrap();
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.file_picker.as_deref(), Some("yazi --chooser-file {chooser}"));
+    assert!(loaded.transparent_bg);
+    assert!(loaded.transparent_modals);
+    assert_eq!(loaded.theme.primary, "#112233");
+    assert_eq!(loaded.accounts.len(), 1);
+}
+
+#[test]
+fn test_image_cache_failed_cooldown_and_account_clear() {
+    use stoat_tui::ui::images::ImageCache;
+
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut cache = ImageCache::new(picker);
+    let k1 = "avatar:primary:u1:av1".to_string();
+    let k2 = "avatar:selfhosted:u2:av2".to_string();
+
+    cache.mark_pending(k1.clone());
+    cache.mark_pending(k2.clone());
+    cache.mark_failed_cooldown(&k1);
+    assert!(cache.is_pending(&k1), "failed key should enter cooldown so redraws do not loop");
+
+    // Clearing primary clears k1 cooldown without touching k2
+    cache.clear_pending_for_account("primary");
+    assert!(!cache.is_pending(&k1));
+    assert!(cache.is_pending(&k2));
 }

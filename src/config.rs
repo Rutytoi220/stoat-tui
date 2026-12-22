@@ -247,6 +247,15 @@ pub struct Config {
     #[serde(default)]
     pub transparent_modals: bool,
 
+    /// Optional external TUI/CLI file picker command template (no shell invoked).
+    /// Examples:
+    /// - `yazi --chooser-file {chooser}`
+    /// - `lf -selection-path {chooser}`
+    /// - `ranger --choosefiles {chooser}`
+    /// - `nnn -p {chooser}`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_picker: Option<String>,
+
     #[serde(default)]
     pub theme: ThemeConfig,
 
@@ -349,6 +358,7 @@ impl Default for Config {
             compact_mode: false,
             transparent_bg: false,
             transparent_modals: false,
+            file_picker: None,
             theme: ThemeConfig::default(),
             accounts: Vec::new(),
             explicit_token_cleared: false,

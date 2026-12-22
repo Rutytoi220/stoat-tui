@@ -262,8 +262,9 @@ async fn main() -> Result<()> {
     );
 
     // 8. Start input stream & optional background stdio probe (after Frame 1)
+    let mut stdin_reader_handle: Option<tokio::task::JoinHandle<()>> = None;
     if env_matched_graphics || !io::stdin().is_terminal() {
-        EventHandler::spawn_stdin_reader(tx.clone());
+        stdin_reader_handle = Some(EventHandler::spawn_stdin_reader(tx.clone()));
     } else {
         let probe_tx = tx.clone();
         tokio::task::spawn_blocking(move || {
@@ -272,7 +273,7 @@ async fn main() -> Result<()> {
             if let Ok(probed) = ratatui_image::picker::Picker::from_query_stdio_with_options(opts) {
                 let _ = probe_tx.blocking_send(AppEvent::PickerResolved(std::sync::Arc::new(probed)));
             }
-            EventHandler::spawn_stdin_reader(probe_tx);
+            let _ = EventHandler::spawn_stdin_reader(probe_tx);
         });
     }
 
@@ -284,6 +285,32 @@ async fn main() -> Result<()> {
         tokio::select! {
             Some(event) = event_handler.rx.recv() => {
                 app.handle_event(event).await;
+            }
+        }
+        if let Some(picker_req) = app.state.pending_external_picker.take() {
+            if let Some(handle) = stdin_reader_handle.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+            let selected_res = run_external_file_picker(&mut terminal, &picker_req.command_template);
+            stdin_reader_handle = Some(EventHandler::spawn_stdin_reader(tx.clone()));
+            app.state.needs_full_redraw = true;
+            match selected_res {
+                Ok(paths) if paths.is_empty() => {
+                    // Quiet cancellation (e.g. user pressed q in yazi)
+                    app.state.status_message = None;
+                }
+                Ok(paths) => {
+                    app.upload_files_for_account(
+                        paths,
+                        picker_req.account_id,
+                        picker_req.autumn_url,
+                        Vec::new(),
+                    );
+                }
+                Err(err) => {
+                    app.state.set_status(format!("File picker error: {}", err));
+                }
             }
         }
         if !app.state.should_quit {
@@ -310,4 +337,76 @@ async fn main() -> Result<()> {
     app.shutdown().await;
 
     Ok(())
+}
+
+struct TerminalRestoreGuard;
+
+impl Drop for TerminalRestoreGuard {
+    fn drop(&mut self) {
+        let _ = enable_raw_mode();
+        let mut out = io::stdout();
+        let _ = execute!(
+            out,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste,
+            crossterm::cursor::Hide
+        );
+        let _ = io::Write::flush(&mut out);
+    }
+}
+
+fn run_external_file_picker<W: io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    command_template: &str,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let chooser_path = stoat_tui::picker::create_secure_temp_file("stoat-tui-chooser", "txt")
+        .map_err(|e| format!("Failed to create chooser file: {}", e))?;
+
+    let argv = match stoat_tui::picker::parse_file_picker_command(command_template, &chooser_path) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = std::fs::remove_file(&chooser_path);
+            return Err(e);
+        }
+    };
+
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        Show
+    );
+    let _ = io::Write::flush(&mut io::stdout());
+
+    let _restore_guard = TerminalRestoreGuard;
+
+    let spawn_res = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status();
+
+    let status = match spawn_res {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_file(&chooser_path);
+            return Err(if e.kind() == io::ErrorKind::NotFound {
+                format!("Executable '{}' not found", argv[0])
+            } else {
+                format!("Failed to launch '{}': {}", argv[0], e)
+            });
+        }
+    };
+
+    let contents = std::fs::read_to_string(&chooser_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&chooser_path);
+
+    if !status.success() && contents.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(stoat_tui::picker::parse_chooser_output(&contents))
 }

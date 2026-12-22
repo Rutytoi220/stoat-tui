@@ -14,6 +14,7 @@ pub struct ImageCache {
     protocols: HashMap<String, CachedImage>,
     lru_order: VecDeque<String>,
     pending_fetches: HashSet<String>,
+    failed_cooldowns: HashMap<String, (u32, std::time::Instant)>,
     max_capacity: usize,
     picker: Arc<Picker>,
 }
@@ -58,6 +59,7 @@ impl ImageCache {
             protocols: HashMap::new(),
             lru_order: VecDeque::new(),
             pending_fetches: HashSet::new(),
+            failed_cooldowns: HashMap::new(),
             max_capacity: 128,
             picker,
         }
@@ -93,7 +95,13 @@ impl ImageCache {
     }
 
     pub fn is_pending(&self, key: &str) -> bool {
-        self.pending_fetches.contains(key)
+        if self.pending_fetches.contains(key) {
+            return true;
+        }
+        if let Some((_, until)) = self.failed_cooldowns.get(key) {
+            return std::time::Instant::now() < *until;
+        }
+        false
     }
 
     pub fn mark_pending(&mut self, key: String) -> bool {
@@ -102,6 +110,7 @@ impl ImageCache {
 
     pub fn insert(&mut self, key: String, dyn_img: DynamicImage) {
         self.pending_fetches.remove(&key);
+        self.failed_cooldowns.remove(&key);
         if let Some(pos) = self.lru_order.iter().position(|k| k == &key) {
             self.lru_order.remove(pos);
         }
@@ -131,6 +140,7 @@ impl ImageCache {
 
     pub fn remove(&mut self, key: &str) {
         self.pending_fetches.remove(key);
+        self.failed_cooldowns.remove(key);
         self.protocols.remove(key);
         if let Some(pos) = self.lru_order.iter().position(|k| k == key) {
             self.lru_order.remove(pos);
@@ -139,6 +149,7 @@ impl ImageCache {
 
     pub fn remove_matching(&mut self, needle: &str) {
         self.pending_fetches.retain(|k| !k.contains(needle));
+        self.failed_cooldowns.retain(|k, _| !k.contains(needle));
         self.protocols.retain(|k, _| !k.contains(needle));
         self.lru_order.retain(|k| !k.contains(needle));
     }
@@ -147,15 +158,33 @@ impl ImageCache {
         self.pending_fetches.remove(key);
     }
 
+    pub fn mark_failed_cooldown(&mut self, key: &str) {
+        self.pending_fetches.remove(key);
+        let attempts = self
+            .failed_cooldowns
+            .get(key)
+            .map(|(n, _)| n.saturating_add(1))
+            .unwrap_or(1);
+        let wait_secs = match attempts {
+            1 => 15,
+            2 => 60,
+            _ => 300,
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+        self.failed_cooldowns.insert(key.to_string(), (attempts, until));
+    }
+
     pub fn clear_pending_for_account(&mut self, account_id: &str) {
         if account_id.is_empty() {
             return;
         }
         let needle = format!(":{}:", account_id);
-        self.pending_fetches.retain(|k| {
+        let matches = |k: &str| {
             let mut parts = k.split(':');
             let _prefix = parts.next();
-            parts.next() != Some(account_id) && !k.contains(&needle)
-        });
+            parts.next() == Some(account_id) || k.contains(&needle)
+        };
+        self.pending_fetches.retain(|k| !matches(k));
+        self.failed_cooldowns.retain(|k, _| !matches(k));
     }
 }

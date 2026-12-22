@@ -54,6 +54,14 @@ pub enum SettingsEditTarget {
     Bio,
     AvatarPath,
     BannerPath,
+    FilePicker,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingExternalPicker {
+    pub command_template: String,
+    pub account_id: String,
+    pub autumn_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +231,8 @@ pub struct AppState {
     pub show_servers_rail: bool,
     pub show_channels_rail: bool,
     pub needs_full_redraw: bool,
+    pub pending_external_picker: Option<PendingExternalPicker>,
+    pub staged_temp_files: Vec<std::path::PathBuf>,
 
     pub show_login_modal: bool,
     pub is_demo_mode: bool,
@@ -427,6 +437,8 @@ impl AppState {
             show_servers_rail: true,
             show_channels_rail: true,
             needs_full_redraw: false,
+            pending_external_picker: None,
+            staged_temp_files: Vec::new(),
 
             show_login_modal: show_login,
             is_demo_mode: false,

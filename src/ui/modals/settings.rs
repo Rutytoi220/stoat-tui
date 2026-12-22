@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Widget};
 
 pub const PROFILE_ITEM_COUNT: usize = 8;
-pub const SETTINGS_ITEM_COUNT: usize = 8;
+pub const SETTINGS_ITEM_COUNT: usize = 9;
 
 pub struct SettingsModal<'a> {
     state: &'a AppState,
@@ -228,6 +228,20 @@ impl<'a> Widget for SettingsModal<'a> {
                 if borderless { "Logout".into() } else { "Log Out (All)".into() },
                 if borderless { "[Out]".into() } else { "[ Clear All ]".into() },
                 Color::Rgb(240, 80, 80),
+            ),
+            (
+                if borderless { "Picker".into() } else { "External File Picker".into() },
+                inline_val(
+                    SettingsEditTarget::FilePicker,
+                    self.state
+                        .config
+                        .file_picker
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.chars().take(28).collect::<String>())
+                        .unwrap_or_else(|| "(built-in)".to_string()),
+                ),
+                Color::Cyan,
             ),
         ]);
 

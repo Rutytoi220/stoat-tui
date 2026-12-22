@@ -105,7 +105,7 @@ impl EventHandler {
         Self { rx, tx }
     }
 
-    pub fn spawn_stdin_reader(event_tx: mpsc::Sender<AppEvent>) {
+    pub fn spawn_stdin_reader(event_tx: mpsc::Sender<AppEvent>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut reader = event::EventStream::new();
             while let Some(crossterm_event) = reader.next().await {
@@ -133,7 +133,7 @@ impl EventHandler {
                     _ => {}
                 }
             }
-        });
+        })
     }
 
     pub fn sender(&self) -> mpsc::Sender<AppEvent> {
