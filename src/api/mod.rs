@@ -1097,7 +1097,7 @@ impl DeltaClient {
     }
 
     pub async fn fetch_server_members(&self, server_id: &str) -> Result<ServerMembersResponse> {
-        let url = format!("{}/servers/{}/members", self.api_url, server_id);
+        let url = format!("{}/servers/{}/members?exclude_offline=false", self.api_url, server_id);
         log_debug!("GET {} (fetching server members)", url);
         let resp = self
             .client
@@ -1118,6 +1118,54 @@ impl DeltaClient {
             .await
             .context("Failed to parse server members JSON")?;
         Ok(res)
+    }
+
+    pub async fn fetch_server_emojis(&self, server_id: &str) -> Result<Vec<crate::api::models::Emoji>> {
+        let url = format!("{}/servers/{}/emojis", self.api_url.trim_end_matches('/'), server_id);
+        log_debug!("GET {} (fetching server emojis)", url);
+        let resp = self
+            .client
+            .get(&url)
+            .headers(self.headers())
+            .send()
+            .await
+            .with_context(|| format!("Failed to fetch server emojis at {}", url))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Fetch server emojis error ({}): {}", status, err_text));
+        }
+
+        let emojis: Vec<crate::api::models::Emoji> = resp
+            .json()
+            .await
+            .context("Failed to parse server emojis JSON")?;
+        Ok(emojis)
+    }
+
+    pub async fn fetch_emoji(&self, emoji_id: &str) -> Result<crate::api::models::Emoji> {
+        let url = format!("{}/custom/emoji/{}", self.api_url.trim_end_matches('/'), emoji_id);
+        log_debug!("GET {} (fetching custom emoji)", url);
+        let resp = self
+            .client
+            .get(&url)
+            .headers(self.headers())
+            .send()
+            .await
+            .with_context(|| format!("Failed to fetch custom emoji at {}", url))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Fetch custom emoji error ({}): {}", status, err_text));
+        }
+
+        let emoji: crate::api::models::Emoji = resp
+            .json()
+            .await
+            .context("Failed to parse custom emoji JSON")?;
+        Ok(emoji)
     }
 
     pub async fn fetch_user_profile(&self, user_id: &str) -> Result<UserProfile> {

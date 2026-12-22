@@ -372,7 +372,7 @@ fn test_gateway_messages_serde() {
 
     let res_msg = ServerMessage::parse_resilient(malformed_ready).expect("Failed to parse resilient Ready");
     match res_msg {
-        ServerMessage::Ready { users, servers, channels, members } => {
+        ServerMessage::Ready { users, servers, channels, members, .. } => {
             assert_eq!(users.len(), 2);
             assert_eq!(users[0].id, "u2");
             assert_eq!(users[0].username, "bob");
@@ -2204,6 +2204,11 @@ async fn test_settings_modal_shift_s_persistence_and_10x10_render() {
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))).await;
     assert!(app.state.config.transparent_bg);
 
+    // Move to Transparent Modals and toggle ON
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))).await;
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))).await;
+    assert!(app.state.config.transparent_modals);
+
     // Move to Accent Color Preset and cycle to Blurple
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))).await;
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))).await;
@@ -2338,6 +2343,7 @@ async fn test_multi_account_migration_and_unified_dm_list() {
                     ..Default::default()
                 }],
                 members: vec![],
+                emojis: vec![],
             },
         ))),
     })
@@ -2374,6 +2380,7 @@ async fn test_multi_account_migration_and_unified_dm_list() {
                     ..Default::default()
                 }],
                 members: vec![],
+                emojis: vec![],
             },
         ))),
     })
@@ -4672,6 +4679,124 @@ async fn test_milestone1_multi_account_config_isolation_filtering_and_disconnect
         GatewayStatus::Connected { .. }
     ));
     assert!(matches!(app.state.gateway_status, GatewayStatus::Connected { .. }));
+}
+
+#[tokio::test]
+async fn test_issue2_members_emojis_saved_notes_order_and_transparent_modals() {
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Channel, Emoji, Member, MemberId, User};
+    use stoat_tui::config::ThemeConfig;
+    use stoat_tui::event::AppEvent;
+    use stoat_tui::gateway::messages::ServerMessage;
+    use stoat_tui::gateway::GatewayEvent;
+    use stoat_tui::state::{resolve_custom_emojis_in_text, ActiveRail};
+    use stoat_tui::ui;
+    use stoat_tui::ui::theme::Theme;
+
+    // 1. transparent_modals toggle
+    let opaque_theme = Theme::from_config_with_options(&ThemeConfig::default(), true, false);
+    assert_eq!(opaque_theme.bg, Color::Reset);
+    assert_ne!(opaque_theme.modal_bg, Color::Reset);
+    let transp_theme = Theme::from_config_with_options(&ThemeConfig::default(), true, true);
+    assert_eq!(transp_theme.bg, Color::Reset);
+    assert_eq!(transp_theme.modal_bg, Color::Reset);
+
+    // 2. Custom emoji :ULID: -> :name:, code skip, unknown ID fallback, Unicode intact
+    let mut cache = std::collections::HashMap::new();
+    let e_known = "01J00000000000000000000001";
+    let e_unknown = "01J00000000000000000000002";
+    cache.insert(e_known.to_string(), "pepega".to_string());
+    let sample = format!("hi :{}: 🔥 :{}: `:{}:`", e_known, e_unknown, e_known);
+    let (resolved, missing) = resolve_custom_emojis_in_text(&sample, &cache);
+    assert_eq!(resolved, format!("hi :pepega: 🔥 :{}: `:{}:`", e_unknown, e_known));
+    assert_eq!(missing, vec![e_unknown.to_string()]);
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let (cfg, _guard) = isolated_config(Some("tok_issue2"));
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+    app.state.show_login_modal = false;
+
+    // 3. Server member hydration merges multiple users + ServerMemberJoin / Leave
+    app.handle_event(AppEvent::ServerMembersFetched {
+        server_id: "srv_m".into(),
+        members: vec![
+            Member { id: MemberId { server: "srv_m".into(), user: "u1".into() }, ..Default::default() },
+            Member { id: MemberId { server: "srv_m".into(), user: "u2".into() }, ..Default::default() },
+        ],
+        users: vec![
+            User { id: "u1".into(), username: "alice".into(), ..Default::default() },
+            User { id: "u2".into(), username: "bob".into(), ..Default::default() },
+        ],
+    })
+    .await;
+    assert_eq!(app.state.members.get("srv_m").unwrap().len(), 2);
+    assert!(app.state.fetched_member_servers.contains("srv_m"));
+
+    app.handle_event(AppEvent::Gateway(GatewayEvent::MessageReceived(
+        ServerMessage::ServerMemberJoin { id: "srv_m".into(), user: "u3".into() },
+    )))
+    .await;
+    assert_eq!(app.state.members.get("srv_m").unwrap().len(), 3);
+
+    app.handle_event(AppEvent::Gateway(GatewayEvent::MessageReceived(
+        ServerMessage::ServerMemberLeave { id: "srv_m".into(), user: "u2".into() },
+    )))
+    .await;
+    assert_eq!(app.state.members.get("srv_m").unwrap().len(), 2);
+    assert!(!app.state.members.get("srv_m").unwrap().iter().any(|m| m.id.user == "u2"));
+
+    // 4. EmojiCreate / EmojiDelete live cache updates
+    app.handle_event(AppEvent::Gateway(GatewayEvent::MessageReceived(
+        ServerMessage::EmojiCreate(Emoji { id: e_unknown.into(), name: "kekw".into() }),
+    )))
+    .await;
+    assert_eq!(app.state.emoji_cache.get(e_unknown).map(String::as_str), Some("kekw"));
+    app.handle_event(AppEvent::Gateway(GatewayEvent::MessageReceived(
+        ServerMessage::EmojiDelete { id: e_unknown.into() },
+    )))
+    .await;
+    assert!(!app.state.emoji_cache.contains_key(e_unknown));
+
+    // 5. Saved Notes renders ABOVE the DIRECT MESSAGES header/divider with exact rect mapping
+    app.state.active_rail = ActiveRail::DirectMessages;
+    app.state.active_server_id = None;
+    let saved = Channel {
+        id: "ch_saved_1".into(),
+        channel_type: "SavedMessages".into(),
+        ..Default::default()
+    };
+    let dm = Channel {
+        id: "ch_dm_1".into(),
+        channel_type: "DirectMessage".into(),
+        recipients: Some(vec!["u1".into()]),
+        ..Default::default()
+    };
+    app.state.channels.insert(saved.id.clone(), saved.clone());
+    app.state.channels.insert(dm.id.clone(), dm.clone());
+    app.state.dms = vec![dm, saved];
+
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| ui::render(f, &mut app.state)).unwrap();
+
+    let saved_rect = app
+        .state
+        .rect_channel_items
+        .iter()
+        .find(|(id, _)| id == "ch_saved_1")
+        .map(|(_, r)| *r)
+        .expect("saved notes rect");
+    let dm_rect = app
+        .state
+        .rect_channel_items
+        .iter()
+        .find(|(id, _)| id == "ch_dm_1")
+        .map(|(_, r)| *r)
+        .expect("dm rect");
+    assert_eq!(saved_rect.top(), 0, "Saved Notes must be above DIRECT MESSAGES header");
+    assert_eq!(dm_rect.top(), 3, "DM peer must sit below Saved Notes + header + divider");
 }
 
 #[tokio::test]

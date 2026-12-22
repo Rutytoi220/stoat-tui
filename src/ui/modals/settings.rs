@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Widget};
 
 pub const PROFILE_ITEM_COUNT: usize = 8;
-pub const SETTINGS_ITEM_COUNT: usize = 7;
+pub const SETTINGS_ITEM_COUNT: usize = 8;
 
 pub struct SettingsModal<'a> {
     state: &'a AppState,
@@ -204,6 +204,11 @@ impl<'a> Widget for SettingsModal<'a> {
                 if borderless { "Transp".into() } else { "Transparent Background".into() },
                 if self.state.config.transparent_bg { "[ON]".into() } else { "[OFF]".into() },
                 if self.state.config.transparent_bg { Color::Rgb(35, 165, 90) } else { theme.muted },
+            ),
+            (
+                if borderless { "TrMod".into() } else { "Transparent Modals".into() },
+                if self.state.config.transparent_modals { "[ON]".into() } else { "[OFF]".into() },
+                if self.state.config.transparent_modals { Color::Rgb(35, 165, 90) } else { theme.muted },
             ),
             (
                 if borderless { "Color".into() } else { "Accent Color Preset".into() },

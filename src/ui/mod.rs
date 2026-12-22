@@ -286,10 +286,16 @@ fn populate_server_rects(state: &mut AppState, rail_rect: Rect, _borderless: boo
 fn populate_channel_rects(state: &mut AppState, channels_rect: Rect) {
     state.rect_channel_items.clear();
     let sidebar_items = ChannelsSidebar::new(state).compute_items();
-    let header_lines: u16 = if channels_rect.height < 4 { 0 } else { 2 };
+    let is_dm = matches!(state.active_rail, crate::state::ActiveRail::DirectMessages);
+    let header_lines: u16 = if is_dm || channels_rect.height < 4 { 0 } else { 2 };
     let mut cy = channels_rect.top() + header_lines;
     for item in sidebar_items {
         match item {
+            components::channels::SidebarItem::DmHeader => {
+                if channels_rect.height >= 4 {
+                    cy += 2;
+                }
+            }
             components::channels::SidebarItem::Category(_) => {
                 if channels_rect.height >= 4 {
                     cy += 2;

@@ -1,4 +1,4 @@
-use crate::api::models::{Category, Channel, Member, Message, Server, User};
+use crate::api::models::{Category, Channel, Emoji, Member, MemberId, Message, Server, User};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +21,8 @@ pub enum ServerMessage {
         channels: Vec<Channel>,
         #[serde(default)]
         members: Vec<Member>,
+        #[serde(default)]
+        emojis: Vec<Emoji>,
     },
     Pong {
         data: u64,
@@ -49,6 +51,14 @@ pub enum ServerMessage {
     ServerMemberLeave {
         id: String, // Server ID
         user: String, // User ID
+    },
+    ServerMemberUpdate {
+        id: MemberId,
+        data: serde_json::Value,
+    },
+    EmojiCreate(Emoji),
+    EmojiDelete {
+        id: String,
     },
     UserUpdate {
         id: String,
@@ -151,6 +161,20 @@ impl ServerMessage {
                         .and_then(|u| serde_json::from_value::<User>(u.clone()).ok())
                         .map(|user| ServerMessage::UserRelationship { id, user })
                 }
+                "ServerMemberUpdate" => {
+                    let id_opt = val
+                        .get("id")
+                        .and_then(|v| serde_json::from_value::<MemberId>(v.clone()).ok());
+                    let data = val.get("data").cloned().unwrap_or(serde_json::Value::Null);
+                    id_opt.map(|id| ServerMessage::ServerMemberUpdate { id, data })
+                }
+                "EmojiCreate" => serde_json::from_value::<Emoji>(val.clone())
+                    .ok()
+                    .map(ServerMessage::EmojiCreate),
+                "EmojiDelete" => val
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|id| ServerMessage::EmojiDelete { id: id.to_string() }),
                 _ => Some(ServerMessage::Unknown),
             }
         } else {
@@ -261,10 +285,20 @@ pub fn parse_resilient_ready(val: &serde_json::Value) -> ServerMessage {
         }
     }
 
+    let mut emojis = Vec::new();
+    if let Some(emoji_arr) = val.get("emojis").and_then(|v| v.as_array()) {
+        for e_val in emoji_arr {
+            if let Ok(e) = serde_json::from_value::<Emoji>(e_val.clone()) {
+                emojis.push(e);
+            }
+        }
+    }
+
     ServerMessage::Ready {
         users,
         servers,
         channels,
         members,
+        emojis,
     }
 }

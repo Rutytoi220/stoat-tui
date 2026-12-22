@@ -196,6 +196,9 @@ pub struct Config {
     pub transparent_bg: bool,
 
     #[serde(default)]
+    pub transparent_modals: bool,
+
+    #[serde(default)]
     pub theme: ThemeConfig,
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -296,6 +299,7 @@ impl Default for Config {
             call_sounds_enabled: true,
             compact_mode: false,
             transparent_bg: false,
+            transparent_modals: false,
             theme: ThemeConfig::default(),
             accounts: Vec::new(),
             explicit_token_cleared: false,

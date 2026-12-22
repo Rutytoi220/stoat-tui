@@ -57,10 +57,12 @@ impl App {
         )));
 
         let (user_fetch_tx, mut user_fetch_rx) = mpsc::unbounded_channel::<(String, String)>();
+        let (emoji_fetch_tx, mut emoji_fetch_rx) = mpsc::unbounded_channel::<(String, String)>();
         let (image_fetch_tx, mut image_fetch_rx) = mpsc::unbounded_channel::<(String, String)>();
         crate::voice::sounds::set_enabled(config.call_sounds_enabled);
         let mut state = AppState::new(config);
         state.user_fetch_tx = Some(user_fetch_tx);
+        state.emoji_fetch_tx = Some(emoji_fetch_tx);
         state.image_fetch_tx = Some(image_fetch_tx);
         state.image_cache = Some(crate::ui::images::ImageCache::new(picker));
 
@@ -131,6 +133,35 @@ impl App {
                     }
                     Err(e) => {
                         log_warn!("Background user fetch failed for {} ({}): {}", user_id, account_id, e);
+                    }
+                }
+            }
+        });
+
+        let api_client_emoji = api_client.clone();
+        let account_clients_emoji = account_clients.clone();
+        let event_tx_emoji = event_tx.clone();
+        tokio::spawn(async move {
+            while let Some((account_id, emoji_id)) = emoji_fetch_rx.recv().await {
+                let maybe_client = account_clients_emoji
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&account_id).cloned());
+                let client = match maybe_client {
+                    Some(c) => c,
+                    None => api_client_emoji.lock().await.clone(),
+                };
+                match client.fetch_emoji(&emoji_id).await {
+                    Ok(emoji) => {
+                        let _ = event_tx_emoji
+                            .send(AppEvent::EmojiFetched(emoji))
+                            .await;
+                    }
+                    Err(e) => {
+                        log_debug!("Custom emoji fetch failed for {} ({}): {}", emoji_id, account_id, e);
+                        let _ = event_tx_emoji
+                            .send(AppEvent::EmojiFetchFailed(emoji_id))
+                            .await;
                     }
                 }
             }
@@ -1268,7 +1299,41 @@ impl App {
                     self.state.user_accounts.insert(u.id.clone(), srv_acc.clone());
                     self.state.users.insert(u.id.clone(), u);
                 }
-                self.state.members.insert(server_id, members);
+                let entry = self.state.members.entry(server_id.clone()).or_default();
+                for m in members {
+                    if let Some(existing) = entry.iter_mut().find(|e| e.id.user == m.id.user) {
+                        *existing = m;
+                    } else {
+                        entry.push(m);
+                    }
+                }
+                self.state.fetched_member_servers.insert(server_id);
+            }
+            AppEvent::ServerEmojisFetched { server_id, emojis } => {
+                for e in emojis {
+                    if !e.name.trim().is_empty() {
+                        self.state.emoji_missing.remove(&e.id);
+                        self.state.emoji_cache.insert(e.id, e.name);
+                    }
+                }
+                self.state.fetched_emoji_servers.insert(server_id);
+            }
+            AppEvent::EmojiFetched(e) => {
+                if let Ok(mut pending) = self.state.pending_emoji_fetches.lock() {
+                    pending.remove(&e.id);
+                }
+                if !e.name.trim().is_empty() {
+                    self.state.emoji_missing.remove(&e.id);
+                    self.state.emoji_cache.insert(e.id, e.name);
+                } else {
+                    self.state.emoji_missing.insert(e.id);
+                }
+            }
+            AppEvent::EmojiFetchFailed(emoji_id) => {
+                if let Ok(mut pending) = self.state.pending_emoji_fetches.lock() {
+                    pending.remove(&emoji_id);
+                }
+                self.state.emoji_missing.insert(emoji_id);
             }
             AppEvent::UserProfileFetched { user_id, profile } => {
                 self.state.user_profiles.insert(user_id, profile);
@@ -3138,7 +3203,7 @@ impl App {
                 }
             }
             GatewayEvent::MessageReceived(msg) => match msg {
-                ServerMessage::Ready { users, servers, channels, members } => {
+                ServerMessage::Ready { users, servers, channels, members, emojis } => {
                     self.state.clear_mock_data();
                     self.state.account_gateway_statuses.insert(account_id.to_string(), GatewayStatus::Connected { latency_ms: 20 });
                     self.state.gateway_status = match self.state.gateway_status {
@@ -3193,7 +3258,19 @@ impl App {
                     }
 
                     for m in members {
-                        self.state.members.entry(m.id.server.clone()).or_default().push(m);
+                        let entry = self.state.members.entry(m.id.server.clone()).or_default();
+                        if let Some(existing) = entry.iter_mut().find(|e| e.id.user == m.id.user) {
+                            *existing = m;
+                        } else {
+                            entry.push(m);
+                        }
+                    }
+
+                    for e in emojis {
+                        if !e.name.trim().is_empty() {
+                            self.state.emoji_missing.remove(&e.id);
+                            self.state.emoji_cache.insert(e.id, e.name);
+                        }
                     }
 
                     // Pre-resolve all DM recipients on this account
@@ -3396,6 +3473,50 @@ impl App {
                 }
                 ServerMessage::ChannelDelete { id } => {
                     self.remove_channel_locally(&id);
+                }
+                ServerMessage::ServerMemberJoin { id, user } => {
+                    let _ = self.state.resolve_user_in_account(account_id, &user);
+                    let entry = self.state.members.entry(id.clone()).or_default();
+                    if !entry.iter().any(|m| m.id.user == user) {
+                        entry.push(crate::api::models::Member {
+                            id: crate::api::models::MemberId {
+                                server: id,
+                                user,
+                            },
+                            ..Default::default()
+                        });
+                    }
+                }
+                ServerMessage::ServerMemberLeave { id, user } => {
+                    if let Some(entry) = self.state.members.get_mut(&id) {
+                        entry.retain(|m| m.id.user != user);
+                    }
+                }
+                ServerMessage::ServerMemberUpdate { id, data } => {
+                    let entry = self.state.members.entry(id.server.clone()).or_default();
+                    if let Some(member) = entry.iter_mut().find(|m| m.id.user == id.user) {
+                        if let Some(nick) = data.get("nickname").and_then(|v| v.as_str()) {
+                            member.nickname = Some(nick.to_string());
+                        }
+                        if let Some(roles) = data.get("roles").and_then(|v| v.as_array()) {
+                            member.roles = Some(
+                                roles
+                                    .iter()
+                                    .filter_map(|r| r.as_str().map(str::to_string))
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
+                ServerMessage::EmojiCreate(emoji) => {
+                    if !emoji.name.trim().is_empty() {
+                        self.state.emoji_missing.remove(&emoji.id);
+                        self.state.emoji_cache.insert(emoji.id, emoji.name);
+                    }
+                }
+                ServerMessage::EmojiDelete { id } => {
+                    self.state.emoji_cache.remove(&id);
+                    self.state.emoji_missing.remove(&id);
                 }
                 ServerMessage::VoiceChannelJoin { id, user } => {
                     let _ = self.state.resolve_user_in_account(account_id, &user);
@@ -3675,6 +3796,34 @@ impl App {
         });
     }
 
+    pub async fn fetch_server_emojis(&self, server_id: String) {
+        if self.state.fetched_emoji_servers.contains(&server_id) {
+            return;
+        }
+        log_debug!("Fetching emojis for server {}", server_id);
+        let acc_id = self.state.account_for_server(&server_id).to_string();
+        let api = self.client_for_account_arc(&acc_id);
+        let tx = self.event_tx.clone();
+        let sid = server_id.clone();
+
+        tokio::spawn(async move {
+            let client = api.lock().await.clone();
+            match client.fetch_server_emojis(&sid).await {
+                Ok(emojis) => {
+                    let _ = tx
+                        .send(AppEvent::ServerEmojisFetched {
+                            server_id: sid,
+                            emojis,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    log_debug!("Failed to fetch server emojis for {}: {}", sid, e);
+                }
+            }
+        });
+    }
+
     pub async fn fetch_user_profile(&self, user_id: String) {
         log_debug!("Fetching profile for user {}", user_id);
         let acc_id = self.state.account_for_user(&user_id).to_string();
@@ -3743,9 +3892,12 @@ impl App {
             self.state.active_rail = ActiveRail::Server(sid.clone());
             self.state.active_server_id = Some(sid.clone());
 
-            // Fetch server members if not already fetched
-            if !self.state.members.contains_key(sid) {
+            // Fetch full server members & custom emojis once per server
+            if !self.state.fetched_member_servers.contains(sid) {
                 self.fetch_server_members(sid.clone()).await;
+            }
+            if !self.state.fetched_emoji_servers.contains(sid) {
+                self.fetch_server_emojis(sid.clone()).await;
             }
 
             if let Some(pos) = self.state.servers.iter().position(|s| &s.id == sid) {
@@ -3817,9 +3969,12 @@ impl App {
             self.state.active_rail = ActiveRail::Server(sid.clone());
             self.state.active_server_id = Some(sid.clone());
 
-            // Fetch server members if not already fetched
-            if !self.state.members.contains_key(sid) {
+            // Fetch full server members & custom emojis once per server
+            if !self.state.fetched_member_servers.contains(sid) {
                 self.fetch_server_members(sid.clone()).await;
+            }
+            if !self.state.fetched_emoji_servers.contains(sid) {
+                self.fetch_server_emojis(sid.clone()).await;
             }
             if let Some(pos) = self.state.servers.iter().position(|s| &s.id == sid) {
                 self.state.selected_server_index = pos + 1;
@@ -4926,13 +5081,23 @@ impl App {
             }
             3 => {
                 self.state.config.transparent_bg = !self.state.config.transparent_bg;
-                self.state.theme = crate::ui::theme::Theme::from_config_with_transparency(
+                self.state.theme = crate::ui::theme::Theme::from_config_with_options(
                     &self.state.config.theme,
                     self.state.config.transparent_bg,
+                    self.state.config.transparent_modals,
                 );
                 let _ = self.state.config.save();
             }
             4 => {
+                self.state.config.transparent_modals = !self.state.config.transparent_modals;
+                self.state.theme = crate::ui::theme::Theme::from_config_with_options(
+                    &self.state.config.theme,
+                    self.state.config.transparent_bg,
+                    self.state.config.transparent_modals,
+                );
+                let _ = self.state.config.save();
+            }
+            5 => {
                 let len = crate::config::ACCENT_PRESETS.len() as i32;
                 if len > 0 {
                     let cur = self.state.current_accent_preset_index() as i32;
@@ -4998,7 +5163,7 @@ impl App {
         }
 
         match idx - PROFILE_ITEM_COUNT {
-            0 | 2 | 3 | 4 => self.adjust_setting(idx, 1),
+            0 | 2 | 3 | 4 | 5 => self.adjust_setting(idx, 1),
             1 => {
                 let next = if self.state.left_sidebar_width >= 52 {
                     16
@@ -5009,7 +5174,7 @@ impl App {
                 self.state.config.left_sidebar_width = next;
                 let _ = self.state.config.save();
             }
-            5 => {
+            6 => {
                 self.state.show_settings_modal = false;
                 self.state.show_login_modal = true;
                 self.state.login_field_index = 0;
@@ -5022,11 +5187,11 @@ impl App {
                 self.state.login_token_input.clear();
                 let _ = self.state.config.save();
             }
-            6 => {
+            7 => {
                 self.logout_current_session();
             }
-            n if n >= 7 => {
-                let acc_idx = n - 7;
+            n if n >= 8 => {
+                let acc_idx = n - 8;
                 if let Some(acc) = self.state.config.accounts.get(acc_idx).cloned() {
                     self.remove_account_by_id(&acc.id);
                 }

@@ -284,6 +284,14 @@ pub struct AppState {
     pub pending_user_fetches: Arc<Mutex<HashSet<String>>>,
     pub user_fetch_tx: Option<mpsc::UnboundedSender<(String, String)>>,
 
+    // Custom emoji resolution cache (emoji_id -> name) + negative cache
+    pub emoji_cache: HashMap<String, String>,
+    pub emoji_missing: HashSet<String>,
+    pub pending_emoji_fetches: Arc<Mutex<HashSet<String>>>,
+    pub emoji_fetch_tx: Option<mpsc::UnboundedSender<(String, String)>>,
+    pub fetched_member_servers: HashSet<String>,
+    pub fetched_emoji_servers: HashSet<String>,
+
     // Autumn CDN & Async Image Cache
     pub autumn_url: String,
     pub image_cache: Option<crate::ui::images::ImageCache>,
@@ -318,7 +326,11 @@ pub struct AppState {
 impl AppState {
     pub fn new(mut config: Config) -> Self {
         config.migrate_legacy_account();
-        let theme = Theme::from_config_with_transparency(&config.theme, config.transparent_bg);
+        let theme = Theme::from_config_with_options(
+            &config.theme,
+            config.transparent_bg,
+            config.transparent_modals,
+        );
         let has_token = !config.accounts.is_empty()
             || config.token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
         let show_login = !has_token;
@@ -472,6 +484,12 @@ impl AppState {
             call_fallback_names: HashMap::new(),
             pending_user_fetches: Arc::new(Mutex::new(HashSet::new())),
             user_fetch_tx: None,
+            emoji_cache: HashMap::new(),
+            emoji_missing: HashSet::new(),
+            pending_emoji_fetches: Arc::new(Mutex::new(HashSet::new())),
+            emoji_fetch_tx: None,
+            fetched_member_servers: HashSet::new(),
+            fetched_emoji_servers: HashSet::new(),
 
             autumn_url: "https://cdn.stoatusercontent.com".to_string(),
             image_cache: None,
@@ -1761,4 +1779,68 @@ fn contains_mention_token(haystack_lower: &str, needle_lower: &str) -> bool {
         start = idx + 1;
     }
     false
+}
+
+/// Returns `true` if `s` is a valid 26-character Crockford Base32 ULID.
+pub fn is_ulid(s: &str) -> bool {
+    const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    s.len() == 26
+        && s.bytes()
+            .all(|b| CROCKFORD.contains(&b.to_ascii_uppercase()))
+}
+
+/// Replaces `:ULID:` custom emoji tokens with `:{name}:` using `emoji_cache`,
+/// skipping inline code (`` `...` ``) and fenced code blocks (```` ```...``` ````).
+/// Unknown/loading ULIDs and Unicode emojis are left untouched.
+/// Returns `(resolved_text, uncached_ulids_encountered)`.
+pub fn resolve_custom_emojis_in_text(
+    text: &str,
+    emoji_cache: &HashMap<String, String>,
+) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(text.len());
+    let mut missing = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_fenced = false;
+    let mut in_inline = false;
+
+    while i < bytes.len() {
+        // Toggle fenced code block ```
+        if !in_inline && text[i..].starts_with("```") {
+            in_fenced = !in_fenced;
+            out.push_str("```");
+            i += 3;
+            continue;
+        }
+        // Toggle inline code `
+        if !in_fenced && bytes[i] == b'`' {
+            in_inline = !in_inline;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        // Check :ULID: when outside code
+        if !in_fenced && !in_inline && bytes[i] == b':' && i + 27 < bytes.len() && bytes[i + 27] == b':' {
+            let candidate = &text[i + 1..i + 27];
+            if is_ulid(candidate) {
+                if let Some(name) = emoji_cache.get(candidate) {
+                    out.push(':');
+                    out.push_str(name);
+                    out.push(':');
+                } else {
+                    if !missing.iter().any(|m: &String| m == candidate) {
+                        missing.push(candidate.to_string());
+                    }
+                    out.push_str(&text[i..i + 28]);
+                }
+                i += 28;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, missing)
 }

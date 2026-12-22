@@ -18,6 +18,8 @@ impl<'a> ChannelsSidebar<'a> {
 
         match &self.state.active_rail {
             ActiveRail::DirectMessages => {
+                let mut saved_items = Vec::new();
+                let mut dm_items = Vec::new();
                 for dm in &self.state.dms {
                     let acc_id = self.state.account_for_channel(&dm.id);
                     if let Some(ref filter) = self.state.active_account_filter {
@@ -44,20 +46,30 @@ impl<'a> ChannelsSidebar<'a> {
                     } else {
                         None
                     };
-                    let prefix = if dm.is_saved_messages() {
+                    let is_saved = dm.is_saved_messages();
+                    let prefix = if is_saved {
                         "📝".to_string()
                     } else {
                         "@".to_string()
                     };
-                    items.push(SidebarItem::Channel {
+                    let entry = SidebarItem::Channel {
                         id: dm.id.clone(),
                         prefix,
                         name,
                         instance_tag,
                         is_voice: false,
                         recipient_id,
-                    });
+                    };
+                    if is_saved {
+                        saved_items.push(entry);
+                    } else {
+                        dm_items.push(entry);
+                    }
                 }
+                // Place Saved Notes ABOVE the DIRECT MESSAGES header/divider
+                items.extend(saved_items);
+                items.push(SidebarItem::DmHeader);
+                items.extend(dm_items);
             }
             ActiveRail::Server(server_id) => {
                 if let Some(server) = self.state.servers.iter().find(|s| &s.id == server_id) {
@@ -107,6 +119,7 @@ impl<'a> ChannelsSidebar<'a> {
 
 #[allow(dead_code)]
 pub enum SidebarItem {
+    DmHeader,
     Category(String),
     Channel {
         id: String,
@@ -162,38 +175,32 @@ impl<'a> Widget for ChannelsSidebar<'a> {
         let max_w = content_width.saturating_sub(pad.saturating_mul(2)) as usize;
         let mut cur_y = area.top();
 
-        // 1. Sidebar Header & divider only when height >= 4
+        // 1. Server header & divider at top (DM header is rendered inline BELOW Saved Notes)
         if area.height >= 4 {
-            let title = match &self.state.active_rail {
-                ActiveRail::DirectMessages => {
-                    if content_width < 16 { "DMs".to_string() } else { "DIRECT MESSAGES".to_string() }
-                }
-                ActiveRail::Server(sid) => {
-                    let base = self.state
-                        .servers
-                        .iter()
-                        .find(|s| &s.id == sid)
-                        .map(|s| s.name.clone())
-                        .unwrap_or_else(|| "SERVER".to_string());
-                    let acc_id = self.state.account_for_server(sid);
-                    if let Some(tag) = self.state.instance_tag_for_account(acc_id) {
-                        format!("{} ({})", base, tag)
-                    } else {
-                        base
-                    }
-                }
-            };
+            if let ActiveRail::Server(sid) = &self.state.active_rail {
+                let base = self.state
+                    .servers
+                    .iter()
+                    .find(|s| &s.id == sid)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| "SERVER".to_string());
+                let acc_id = self.state.account_for_server(sid);
+                let title = if let Some(tag) = self.state.instance_tag_for_account(acc_id) {
+                    format!("{} ({})", base, tag)
+                } else {
+                    base
+                };
 
-            let title_style = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
-            let truncated_title: String = title.chars().take(max_w).collect();
-            crate::ui::write_str(buf, content_rect, start_x, cur_y, &truncated_title, title_style);
-            cur_y += 1;
+                let title_style = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
+                let truncated_title: String = title.chars().take(max_w).collect();
+                crate::ui::write_str(buf, content_rect, start_x, cur_y, &truncated_title, title_style);
+                cur_y += 1;
 
-            // Divider
-            for dx in start_x..start_x.saturating_add(max_w as u16) {
-                crate::ui::put_cell(buf, content_rect, dx, cur_y, '─', Style::default().fg(Color::Rgb(45, 45, 50)));
+                for dx in start_x..start_x.saturating_add(max_w as u16) {
+                    crate::ui::put_cell(buf, content_rect, dx, cur_y, '─', Style::default().fg(Color::Rgb(45, 45, 50)));
+                }
+                cur_y += 1;
             }
-            cur_y += 1;
         }
 
         // 2. Channel items
@@ -206,6 +213,22 @@ impl<'a> Widget for ChannelsSidebar<'a> {
             }
 
             match item {
+                SidebarItem::DmHeader => {
+                    if area.height < 4 {
+                        continue;
+                    }
+                    let dm_title = if content_width < 16 { "DMs" } else { "DIRECT MESSAGES" };
+                    let title_style = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
+                    let truncated_title: String = dm_title.chars().take(max_w).collect();
+                    crate::ui::write_str(buf, content_rect, start_x, cur_y, &truncated_title, title_style);
+                    cur_y += 1;
+                    if cur_y < area.bottom() {
+                        for dx in start_x..start_x.saturating_add(max_w as u16) {
+                            crate::ui::put_cell(buf, content_rect, dx, cur_y, '─', Style::default().fg(Color::Rgb(45, 45, 50)));
+                        }
+                        cur_y += 1;
+                    }
+                }
                 SidebarItem::Category(cat_title) => {
                     if area.height < 4 {
                         continue;

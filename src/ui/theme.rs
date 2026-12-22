@@ -32,10 +32,20 @@ impl Theme {
     }
 
     pub fn from_config_with_transparency(cfg: &ThemeConfig, transparent_bg: bool) -> Self {
+        Self::from_config_with_options(cfg, transparent_bg, false)
+    }
+
+    pub fn from_config_with_options(
+        cfg: &ThemeConfig,
+        transparent_bg: bool,
+        transparent_modals: bool,
+    ) -> Self {
         let primary = parse_hex_color(&cfg.primary);
         let accent = parse_hex_color(&cfg.accent);
         let parsed_sidebar = parse_hex_color(&cfg.sidebar_bg);
-        let modal_bg = if parsed_sidebar == Color::Reset {
+        let modal_bg = if transparent_modals {
+            Color::Reset
+        } else if parsed_sidebar == Color::Reset {
             Color::Rgb(32, 32, 38)
         } else {
             parsed_sidebar

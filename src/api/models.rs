@@ -426,6 +426,14 @@ impl Channel {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Emoji {
+    #[serde(rename = "_id")]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ServerMembersResponse {
     #[serde(default)]
     pub members: Vec<Member>,

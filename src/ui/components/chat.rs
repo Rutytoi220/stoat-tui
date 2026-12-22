@@ -281,10 +281,24 @@ impl<'a> Widget for ChatFeed<'a> {
                 });
             }
 
-            // 2. Content lines
+            // 2. Content lines (with custom :ULID: -> :name: emoji resolution)
             let content = msg.content.as_deref().unwrap_or("");
             if !content.trim().is_empty() {
-                let content_lines = parser.parse_message(content);
+                let (resolved_content, uncached_emojis) =
+                    crate::state::resolve_custom_emojis_in_text(content, &self.state.emoji_cache);
+                if !uncached_emojis.is_empty() {
+                    if let Some(ref tx) = self.state.emoji_fetch_tx {
+                        let msg_acc = self.state.account_for_channel(&msg.channel).to_string();
+                        if let Ok(mut pending) = self.state.pending_emoji_fetches.lock() {
+                            for eid in uncached_emojis {
+                                if !self.state.emoji_missing.contains(&eid) && pending.insert(eid.clone()) {
+                                    let _ = tx.send((msg_acc.clone(), eid));
+                                }
+                            }
+                        }
+                    }
+                }
+                let content_lines = parser.parse_message(&resolved_content);
                 for mut cl in content_lines {
                     if is_compact {
                         let mut prefixed = vec![Span::styled(" ", Style::default())];
