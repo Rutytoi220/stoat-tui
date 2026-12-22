@@ -20,6 +20,7 @@ impl<'a> ChannelsSidebar<'a> {
             ActiveRail::DirectMessages => {
                 let mut saved_items = Vec::new();
                 let mut dm_items = Vec::new();
+                let mut emitted_contacts: std::collections::HashSet<String> = std::collections::HashSet::new();
                 for dm in &self.state.dms {
                     let acc_id = self.state.account_for_channel(&dm.id);
                     if let Some(ref filter) = self.state.active_account_filter {
@@ -35,7 +36,6 @@ impl<'a> ChannelsSidebar<'a> {
                             let _ = self.state.resolve_user_in_account(acc_id, r);
                         }
                     }
-                    let name = dm.display_name(&self.state.users, cur_user_id);
                     let recipient_id = if dm.channel_type == "DirectMessage" {
                         dm.recipients.as_ref().and_then(|r| {
                             r.iter()
@@ -46,6 +46,36 @@ impl<'a> ChannelsSidebar<'a> {
                     } else {
                         None
                     };
+
+                    // Opt-in linked contact collapsing (only when no single-account filter is active)
+                    if self.state.active_account_filter.is_none() && dm.channel_type == "DirectMessage" {
+                        if let Some(ref uid) = recipient_id {
+                            if let Some(contact) = self.state.linked_contact_for_dm(acc_id, uid) {
+                                let linked_tabs = self.state.linked_dm_channels_for_contact(contact);
+                                if linked_tabs.len() >= 2 {
+                                    if !emitted_contacts.insert(contact.label.clone()) {
+                                        continue;
+                                    }
+                                    let active_cid = linked_tabs
+                                        .iter()
+                                        .find(|(_, cid)| self.state.active_channel_id.as_deref() == Some(cid.as_str()))
+                                        .map(|(_, cid)| cid.clone())
+                                        .unwrap_or_else(|| linked_tabs[0].1.clone());
+                                    dm_items.push(SidebarItem::Channel {
+                                        id: active_cid,
+                                        prefix: "@".to_string(),
+                                        name: format!("{} [{}]", contact.label, linked_tabs.len()),
+                                        instance_tag: None,
+                                        is_voice: false,
+                                        recipient_id: Some(uid.clone()),
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    let name = dm.display_name(&self.state.users, cur_user_id);
                     let is_saved = dm.is_saved_messages();
                     let prefix = if is_saved {
                         "📝".to_string()

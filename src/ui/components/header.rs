@@ -205,5 +205,59 @@ impl<'a> Widget for ContentHeader<'a> {
             Style::default().fg(theme.muted).bg(Color::Rgb(28, 30, 36))
         };
         crate::ui::write_str(buf, area, member_rx, cur_y, member_btn, btn_style);
+
+        // Endpoint tabs for linked multi-account contacts (never interleaves timelines)
+        self.state.rect_endpoint_tabs.clear();
+        let tabs = self.state.active_linked_contact_tabs();
+        if tabs.len() >= 2 && area.height >= 2 {
+            let tab_y = area.top() + 1;
+            let mut tx = area.left() + 1;
+            for (idx, (tab_acc, tab_cid)) in tabs.iter().enumerate() {
+                if tx >= area.right().saturating_sub(2) {
+                    break;
+                }
+                let is_active = self.state.active_channel_id.as_deref() == Some(tab_cid.as_str());
+                let acc_color = self.state.account_accent_color(tab_acc);
+                let acc_label = self
+                    .state
+                    .config
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == *tab_acc)
+                    .map(|a| a.label.as_str())
+                    .unwrap_or(tab_acc.as_str());
+                let unread = self.state.unread_counts.get(tab_cid).copied().unwrap_or(0);
+                let dot = if is_active { '●' } else { '○' };
+                let label = if unread > 0 {
+                    format!("[{}: {} {} ({})]", idx + 1, dot, acc_label, unread)
+                } else {
+                    format!("[{}: {} {}]", idx + 1, dot, acc_label)
+                };
+                let fg = if is_active { Color::White } else { theme.muted };
+                let bg = if is_active { acc_color } else { theme.bg };
+                let start_tx = tx;
+                tx = crate::ui::write_str(
+                    buf,
+                    area,
+                    tx,
+                    tab_y,
+                    &label,
+                    Style::default()
+                        .fg(fg)
+                        .bg(bg)
+                        .add_modifier(if is_active { Modifier::BOLD } else { Modifier::empty() }),
+                );
+                self.state.rect_endpoint_tabs.push((
+                    tab_cid.clone(),
+                    Rect {
+                        x: start_tx,
+                        y: tab_y,
+                        width: tx.saturating_sub(start_tx),
+                        height: 1,
+                    },
+                ));
+                tx += 2;
+            }
+        }
     }
 }

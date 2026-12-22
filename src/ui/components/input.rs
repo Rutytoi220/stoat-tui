@@ -22,7 +22,7 @@ impl<'a> Widget for MessageInput<'a> {
 
         let is_focused = self.state.focus == Focus::Input;
         let theme = &self.state.theme;
-        let borderless = area.width < 24 || area.height < 5;
+        let borderless = area.width < 24 || area.height < 3;
         let active_acc_id = self.state.account_for_active_channel();
         let multi_account = self.state.config.accounts.len() > 1;
         let acc_color = self.state.account_accent_color(active_acc_id);
@@ -64,9 +64,9 @@ impl<'a> Widget for MessageInput<'a> {
             let counter_text = format!(" {}/2000 ", char_count);
             let title_top = if multi_account {
                 if is_focused {
-                    format!(" ✎ Message • ● {} ", acc_label)
+                    format!(" ✎ Message → {} ", acc_label)
                 } else {
-                    format!(" ● {} ", acc_label)
+                    format!(" → {} ", acc_label)
                 }
             } else if is_focused {
                 " ✎ Message ".to_string()

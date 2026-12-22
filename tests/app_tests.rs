@@ -4881,6 +4881,127 @@ async fn test_milestone1_live_routing_cdn_keys_call_exclusivity_and_f2_accounts_
 }
 
 #[tokio::test]
+async fn test_milestone2_contacts_linking_endpoint_tabs_and_composer_target() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Channel, User};
+    use stoat_tui::config::{Config, ContactsConfig};
+    use stoat_tui::event::AppEvent;
+    use stoat_tui::state::{ActiveRail, Focus};
+    use stoat_tui::ui;
+
+    // 1. Missing contacts.toml returns empty gracefully
+    let missing_path = std::env::temp_dir().join("stoat_tui_nonexistent_contacts_test.toml");
+    let empty_contacts = ContactsConfig::load_from(&missing_path);
+    assert!(empty_contacts.contacts.is_empty());
+
+    // 2. Valid contacts.toml with an extra unknown account ref
+    let contacts_toml = r#"
+        [[contact]]
+        label = "Roman"
+        accounts = [
+            { account = "alpha-node", user_id = "u_roman_a" },
+            { account = "primary", user_id = "u_roman_p" },
+            { account = "ghost-acc", user_id = "u_ghost" },
+        ]
+    "#;
+    let contacts: ContactsConfig = toml::from_str(contacts_toml).unwrap();
+    assert_eq!(contacts.contacts.len(), 1);
+    assert_eq!(contacts.contacts[0].label, "Roman");
+
+    let multi_toml = r#"
+        transparent_bg = true
+        transparent_modals = false
+
+        [[accounts]]
+        id = "alpha-node"
+        label = "alpha-node"
+        api_url = "https://alpha-node.example.ts.net/api"
+        token = "tok_a"
+
+        [[accounts]]
+        id = "primary"
+        label = "stoat.chat"
+        api_url = "https://api.stoat.chat"
+        token = "tok_p"
+    "#;
+    let cfg: Config = toml::from_str(multi_toml).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+    app.state.show_login_modal = false;
+    app.state.contacts = contacts;
+    app.state.active_rail = ActiveRail::DirectMessages;
+    app.state.active_server_id = None;
+    app.state.focus = Focus::Chat;
+
+    // Seed Saved Notes + two linked Roman DMs across alpha-node and primary
+    let saved = Channel {
+        id: "ch_saved".into(),
+        channel_type: "SavedMessages".into(),
+        ..Default::default()
+    };
+    let dm_a = Channel {
+        id: "dm_roman_a".into(),
+        channel_type: "DirectMessage".into(),
+        recipients: Some(vec!["u_roman_a".into()]),
+        ..Default::default()
+    };
+    let dm_p = Channel {
+        id: "dm_roman_p".into(),
+        channel_type: "DirectMessage".into(),
+        recipients: Some(vec!["u_roman_p".into()]),
+        ..Default::default()
+    };
+    app.state.users.insert("u_roman_a".into(), User { id: "u_roman_a".into(), username: "roman_a".into(), ..Default::default() });
+    app.state.users.insert("u_roman_p".into(), User { id: "u_roman_p".into(), username: "roman_p".into(), ..Default::default() });
+    app.state.channel_accounts.insert("ch_saved".into(), "primary".into());
+    app.state.channel_accounts.insert("dm_roman_a".into(), "alpha-node".into());
+    app.state.channel_accounts.insert("dm_roman_p".into(), "primary".into());
+    app.state.channels.insert("ch_saved".into(), saved.clone());
+    app.state.channels.insert("dm_roman_a".into(), dm_a.clone());
+    app.state.channels.insert("dm_roman_p".into(), dm_p.clone());
+    app.state.dms = vec![saved, dm_a, dm_p];
+    app.state.active_channel_id = Some("dm_roman_a".into());
+
+    // Unknown account 'ghost-acc' is skipped safely; only 2 valid tabs exist
+    let tabs = app.state.active_linked_contact_tabs();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0], ("alpha-node".into(), "dm_roman_a".into()));
+    assert_eq!(tabs[1], ("primary".into(), "dm_roman_p".into()));
+
+    // Render: Saved Notes above DM header, Roman [2] collapsed row, endpoint tabs, composer → alpha-node
+    let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    term.draw(|f| ui::render(f, &mut app.state)).unwrap();
+    let buf_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(buf_text.contains("Roman [2]"), "Linked DM should collapse into Roman [2]");
+    assert!(buf_text.contains("[1: ● alpha-node]"), "Missing active alpha-node endpoint tab");
+    assert!(buf_text.contains("[2: ○ stoat.chat]"), "Missing inactive stoat.chat endpoint tab");
+    assert!(buf_text.contains("→ alpha-node"), "Composer must show active send target");
+    assert_eq!(app.state.rect_channel_items.len(), 2, "Sidebar should have Saved Notes + collapsed Roman [2]");
+
+    // Alt+Right switches active endpoint tab from alpha-node to primary
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT))).await;
+    assert_eq!(app.state.active_channel_id.as_deref(), Some("dm_roman_p"));
+    term.draw(|f| ui::render(f, &mut app.state)).unwrap();
+    let buf_after: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(buf_after.contains("→ stoat.chat"), "Composer target should switch to stoat.chat");
+
+    // Alt+Left switches back to alpha-node; does NOT fire while Focus::Input
+    app.state.focus = Focus::Input;
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT))).await;
+    assert_eq!(app.state.active_channel_id.as_deref(), Some("dm_roman_p"));
+    app.state.focus = Focus::Chat;
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT))).await;
+    assert_eq!(app.state.active_channel_id.as_deref(), Some("dm_roman_a"));
+
+    // Preserve transparent_bg / transparent_modals flags
+    assert!(app.state.config.transparent_bg);
+    assert!(!app.state.config.transparent_modals);
+}
+
+#[tokio::test]
 async fn test_v_key_opens_camera_picker_and_stops_active_camera() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use stoat_tui::state::ScreenPickerMode;

@@ -1,5 +1,5 @@
 use crate::api::models::{Category, Channel, Member, MemberId, Message, Presence, RelationshipStatus, Role, Server, User, UserStatus};
-pub use crate::config::{AccountConfig, AccountId, ScopedId};
+pub use crate::config::{AccountConfig, AccountId, ContactAccountRef, ContactsConfig, LinkedContact, ScopedId};
 use crate::config::Config;
 use crate::ui::theme::Theme;
 use crate::voice::{ActiveCallState, VoiceParticipant};
@@ -243,6 +243,7 @@ pub struct AppState {
     pub active_account_filter: Option<AccountId>,
     pub selected_server: Option<ScopedId>,
     pub selected_channel: Option<ScopedId>,
+    pub contacts: ContactsConfig,
     pub account_states: BTreeMap<AccountId, AccountState>,
     pub account_api_urls: HashMap<String, String>,
     pub account_labels: HashMap<String, Option<String>>,
@@ -307,6 +308,7 @@ pub struct AppState {
     pub rect_input: Rect,
     pub rect_members: Rect,
     pub rect_header: Rect,
+    pub rect_endpoint_tabs: Vec<(String, Rect)>, // (channel_id, Rect)
     pub rect_call_banner: Option<Rect>,
     pub rect_member_toggle: Rect,
     pub rect_command_palette: Rect,
@@ -442,6 +444,7 @@ impl AppState {
             active_account_filter: None,
             selected_server: None,
             selected_channel: None,
+            contacts: ContactsConfig::load(),
             account_states,
             account_api_urls,
             account_labels,
@@ -505,6 +508,7 @@ impl AppState {
             rect_input: Rect::default(),
             rect_members: Rect::default(),
             rect_header: Rect::default(),
+            rect_endpoint_tabs: Vec::new(),
             rect_call_banner: None,
             rect_member_toggle: Rect::default(),
             rect_command_palette: Rect::default(),
@@ -593,6 +597,75 @@ impl AppState {
             return crate::config::parse_hex_color(hex);
         }
         self.theme.accent
+    }
+
+    /// Returns the opt-in linked contact entry matching `(account_id, user_id)`, if any.
+    pub fn linked_contact_for_dm(&self, account_id: &str, user_id: &str) -> Option<&LinkedContact> {
+        self.contacts.contacts.iter().find(|c| {
+            c.accounts
+                .iter()
+                .any(|r| r.account == account_id && r.user_id == user_id)
+        })
+    }
+
+    /// Returns `(account_id, channel_id)` pairs for all configured/present 1-on-1 DMs
+    /// belonging to `contact`. Unknown accounts or missing DMs are skipped gracefully.
+    pub fn linked_dm_channels_for_contact(&self, contact: &LinkedContact) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for ref_acc in &contact.accounts {
+            let acc_known = self.config.accounts.iter().any(|a| a.id == ref_acc.account)
+                || self.account_states.contains_key(&AccountId(ref_acc.account.clone()));
+            if !acc_known {
+                continue;
+            }
+            if let Some(dm) = self.dms.iter().find(|d| {
+                d.channel_type == "DirectMessage"
+                    && self.account_for_channel(&d.id) == ref_acc.account
+                    && d.recipients
+                        .as_ref()
+                        .map(|r| r.iter().any(|uid| uid == &ref_acc.user_id))
+                        .unwrap_or(false)
+            }) {
+                if !out.iter().any(|(_, cid)| cid == &dm.id) {
+                    out.push((ref_acc.account.clone(), dm.id.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// If the active channel is a 1-on-1 DM belonging to a linked contact with 2+ live DM endpoints,
+    /// returns those `(account_id, channel_id)` endpoint tabs; otherwise returns empty.
+    pub fn active_linked_contact_tabs(&self) -> Vec<(String, String)> {
+        let Some(ref active_cid) = self.active_channel_id else {
+            return Vec::new();
+        };
+        let Some(ch) = self.channels.get(active_cid) else {
+            return Vec::new();
+        };
+        if ch.channel_type != "DirectMessage" {
+            return Vec::new();
+        }
+        let acc_id = self.account_for_channel(active_cid);
+        let cur_uid = self.current_user_for_account(acc_id).map(|u| u.id.as_str());
+        let other_uid = ch.recipients.as_ref().and_then(|r| {
+            r.iter()
+                .find(|&id| Some(id.as_str()) != cur_uid)
+                .or_else(|| r.first())
+                .map(String::as_str)
+        });
+        let Some(uid) = other_uid else {
+            return Vec::new();
+        };
+        let Some(contact) = self.linked_contact_for_dm(acc_id, uid) else {
+            return Vec::new();
+        };
+        let tabs = self.linked_dm_channels_for_contact(contact);
+        if tabs.len() >= 2 {
+            tabs
+        } else {
+            Vec::new()
+        }
     }
 
     /// Returns `true` if `msg` directly @mentions the authenticated user on `account_id`

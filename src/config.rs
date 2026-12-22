@@ -98,6 +98,55 @@ pub struct SavedAccount {
 
 pub type AccountConfig = SavedAccount;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContactAccountRef {
+    pub account: String,
+    pub user_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkedContact {
+    pub label: String,
+    #[serde(default)]
+    pub accounts: Vec<ContactAccountRef>,
+}
+
+/// Opt-in cross-account contact linking loaded from `~/.config/stoat-tui/contacts.toml`.
+/// Never auto-merges users by username.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContactsConfig {
+    #[serde(default, rename = "contact")]
+    pub contacts: Vec<LinkedContact>,
+}
+
+impl ContactsConfig {
+    pub fn contacts_path() -> PathBuf {
+        Config::config_dir().join("contacts.toml")
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::contacts_path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(contents) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        toml::from_str::<ContactsConfig>(&contents).unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs::create_dir_all(dir)?;
+            }
+        }
+        let content = toml::to_string_pretty(self).context("Failed to serialize contacts.toml")?;
+        fs::write(path, content).with_context(|| format!("Failed to write {:?}", path))?;
+        Ok(())
+    }
+}
+
 /// Extracts the full hostname (without scheme, path, or port) from an API URL.
 pub fn instance_host(api_url: &str) -> String {
     let trimmed = api_url.trim();

@@ -291,6 +291,34 @@ impl App {
         if let Ok(mut map) = self.account_clients.lock() {
             map.insert(account_id.clone(), client.clone());
         }
+        let aid = AccountId(account_id.clone());
+        if !self.account_handles.contains_key(&aid) {
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
+            let worker_acc_id = aid.clone();
+            let worker_client = client.clone();
+            tokio::spawn(async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    match cmd {
+                        BackendCommand::SendMessage { channel_id, content } => {
+                            let _ = worker_client.send_message(&channel_id, &content).await;
+                        }
+                        BackendCommand::FetchHistory { channel_id, limit } => {
+                            let _ = worker_client.fetch_messages(&channel_id, limit as u32).await;
+                        }
+                        BackendCommand::MarkRead { .. } => {}
+                        BackendCommand::Shutdown => break,
+                    }
+                }
+                log_debug!("Account worker [{}] shut down", worker_acc_id);
+            });
+            self.account_handles.insert(
+                aid.clone(),
+                AccountHandle {
+                    account_id: aid,
+                    cmd_tx,
+                },
+            );
+        }
         let client_arc = Arc::new(Mutex::new(client.clone()));
         if account_id == self.state.active_account_id {
             self.api_client = client_arc.clone();
@@ -2651,12 +2679,36 @@ impl App {
             }
         }
 
-        // 3. Channel Switching: Alt + j/k OR Alt + Down/Up
+        // 3. Endpoint Tab Switching (Alt+Left/Right when viewing a linked contact) & Channel Switching (Alt+j/k)
         if key.modifiers.contains(KeyModifiers::ALT)
             && !key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::SHIFT)
         {
             match key.code {
+                KeyCode::Left if self.state.focus != Focus::Input => {
+                    let tabs = self.state.active_linked_contact_tabs();
+                    if tabs.len() >= 2 {
+                        let cur_pos = tabs
+                            .iter()
+                            .position(|(_, cid)| self.state.active_channel_id.as_deref() == Some(cid.as_str()))
+                            .unwrap_or(0);
+                        let prev = if cur_pos == 0 { tabs.len() - 1 } else { cur_pos - 1 };
+                        self.switch_to_channel(tabs[prev].1.clone()).await;
+                        return;
+                    }
+                }
+                KeyCode::Right if self.state.focus != Focus::Input => {
+                    let tabs = self.state.active_linked_contact_tabs();
+                    if tabs.len() >= 2 {
+                        let cur_pos = tabs
+                            .iter()
+                            .position(|(_, cid)| self.state.active_channel_id.as_deref() == Some(cid.as_str()))
+                            .unwrap_or(0);
+                        let next = (cur_pos + 1) % tabs.len();
+                        self.switch_to_channel(tabs[next].1.clone()).await;
+                        return;
+                    }
+                }
                 KeyCode::Char('j') | KeyCode::Down => {
                     self.nav_next_channel().await;
                     return;
@@ -3069,6 +3121,19 @@ impl App {
                         self.toggle_call().await;
                         return;
                     }
+                }
+
+                // 0b. Click linked contact endpoint tab in header
+                let pos = ratatui::layout::Position::new(mx, my);
+                if let Some((tab_cid, _)) = self
+                    .state
+                    .rect_endpoint_tabs
+                    .iter()
+                    .find(|(_, r)| r.contains(pos))
+                    .cloned()
+                {
+                    self.switch_to_channel(tab_cid).await;
+                    return;
                 }
 
                 // 1. Click Left Rail (Servers & DMs)
@@ -5218,6 +5283,21 @@ impl App {
     }
 
     fn remove_account_by_id(&mut self, account_id: &str) {
+        if self
+            .state
+            .active_call
+            .as_ref()
+            .map(|c| c.account_id == account_id)
+            .unwrap_or(false)
+        {
+            if let Some(h) = self.begin_disconnect_active_call() {
+                self.pending_call_cleanups.push(h);
+            }
+        }
+        if let Some(handle) = self.account_handles.remove(&AccountId(account_id.to_string())) {
+            let _ = handle.cmd_tx.send(BackendCommand::Shutdown);
+        }
+        self.state.account_states.remove(&AccountId(account_id.to_string()));
         if let Some(mut rt) = self.accounts.remove(account_id) {
             if let Some(h) = rt.gateway_handle.take() {
                 h.abort();
