@@ -23,7 +23,7 @@ impl<'a> Widget for MemberRail<'a> {
 
         let is_focused = self.state.focus == Focus::Members;
         let theme = self.state.theme.clone();
-        let borderless = area.width < 24 || area.height < 10;
+        let borderless = area.width < 12 || area.height < 6;
 
         // Render member rail background
         for y in area.top()..area.bottom() {
@@ -55,7 +55,61 @@ impl<'a> Widget for MemberRail<'a> {
 
         let start_x = content_rect.left() + if content_rect.width <= 12 { 0 } else { 1 };
         let max_w = content_rect.right().saturating_sub(start_x) as usize;
-        let mut cur_y = if borderless { content_rect.top() } else { content_rect.top() + 1 };
+        let mut cur_y = content_rect.top();
+
+        // Compute top header title aligned with server name and #General
+        let rail_header = if self.state.active_server_id.is_none() {
+            let dm_channel = self
+                .state
+                .active_channel_id
+                .as_ref()
+                .and_then(|cid| self.state.channels.get(cid));
+            match dm_channel.map(|c| c.channel_type.as_str()) {
+                Some("SavedMessages") => "SAVED NOTES".to_string(),
+                Some("Group") => {
+                    let count = dm_channel
+                        .and_then(|c| c.recipients.as_ref())
+                        .map(|r| r.len())
+                        .unwrap_or(0);
+                    if count > 0 {
+                        format!("PARTICIPANTS ({})", count)
+                    } else {
+                        "PARTICIPANTS".to_string()
+                    }
+                }
+                Some("DirectMessage") => "USER PROFILE".to_string(),
+                _ => "MEMBERS".to_string(),
+            }
+        } else {
+            let sid = self.state.active_server_id.as_deref().unwrap_or("");
+            let count = self.state.members.get(sid).map(|m| m.len()).unwrap_or(0);
+            if count > 0 {
+                format!("MEMBERS ({})", count)
+            } else {
+                "MEMBERS".to_string()
+            }
+        };
+
+        if !borderless && content_rect.height >= 4 {
+            let title_style = ratatui::style::Style::default()
+                .fg(ratatui::style::Color::White)
+                .add_modifier(Modifier::BOLD);
+            let truncated: String = rail_header.chars().take(max_w).collect();
+            crate::ui::write_str(buf, content_rect, start_x, cur_y, &truncated, title_style);
+            cur_y += 1;
+
+            for dx in start_x..start_x.saturating_add(max_w as u16) {
+                crate::ui::put_cell(
+                    buf,
+                    content_rect,
+                    dx,
+                    cur_y,
+                    '─',
+                    ratatui::style::Style::default().fg(ratatui::style::Color::Rgb(45, 45, 50)),
+                );
+            }
+            cur_y += 1;
+        }
 
         if cur_y >= content_rect.bottom() {
             return;
@@ -70,17 +124,6 @@ impl<'a> Widget for MemberRail<'a> {
                 if ch.channel_type == "SavedMessages" {
                     let acc_id = self.state.account_for_channel(&ch.id);
                     let tag = self.state.instance_tag_for_account(acc_id).unwrap_or("stoat.chat");
-                    if content_rect.height >= 4 {
-                        crate::ui::write_str(
-                            buf,
-                            content_rect,
-                            start_x,
-                            cur_y,
-                            "SAVED NOTES",
-                            ratatui::style::Style::default().fg(theme.muted).add_modifier(Modifier::BOLD),
-                        );
-                        cur_y += 2;
-                    }
                     if cur_y < content_rect.bottom() {
                         crate::ui::write_str(
                             buf,
@@ -104,18 +147,6 @@ impl<'a> Widget for MemberRail<'a> {
                     }
                     return;
                 } else if ch.channel_type == "Group" {
-                    if content_rect.height >= 4 {
-                        crate::ui::write_str(
-                            buf,
-                            content_rect,
-                            start_x,
-                            cur_y,
-                            "PARTICIPANTS",
-                            ratatui::style::Style::default().fg(theme.muted).add_modifier(Modifier::BOLD),
-                        );
-                        cur_y += 2;
-                    }
-
                     let recipients = ch.recipients.clone().unwrap_or_default();
                     for uid in recipients {
                         if cur_y >= content_rect.bottom() {
@@ -199,18 +230,6 @@ impl<'a> Widget for MemberRail<'a> {
                             Presence::Busy => ('●', theme.status_dnd, "Do Not Disturb"),
                             _ => ('○', theme.status_offline, "Offline"),
                         };
-
-                        if content_rect.height >= 6 && content_rect.width >= 14 {
-                            crate::ui::write_str(
-                                buf,
-                                content_rect,
-                                start_x,
-                                cur_y,
-                                "USER PROFILE",
-                                ratatui::style::Style::default().fg(theme.muted).add_modifier(Modifier::BOLD),
-                            );
-                            cur_y += 2;
-                        }
 
                         // Large PFP Area (Width: up to 10, Height: 5) when space permits
                         let pfp_w = 10.min(content_rect.width.saturating_sub(4));

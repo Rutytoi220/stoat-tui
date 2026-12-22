@@ -177,12 +177,16 @@ impl<'a> Widget for ChatFeed<'a> {
             let y2 = y1 + 1;
             if y2 < area.bottom() && max_line_w > 0 {
                 let sub = if is_compact { "No msgs" } else { "This is the start of the channel history. Send a message below to begin chatting!" };
-                buf.set_line(
-                    line_x,
-                    y2,
-                    &Line::from(Span::styled(sub, Style::default().fg(theme.muted))),
-                    max_line_w,
-                );
+                let sub_rect = Rect {
+                    x: line_x,
+                    y: y2,
+                    width: max_line_w,
+                    height: area.bottom().saturating_sub(y2),
+                };
+                ratatui::widgets::Paragraph::new(sub)
+                    .style(Style::default().fg(theme.muted))
+                    .wrap(ratatui::widgets::Wrap { trim: true })
+                    .render(sub_rect, buf);
             }
             return;
         }

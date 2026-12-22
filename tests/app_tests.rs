@@ -5478,3 +5478,152 @@ fn test_fit_image_to_cells_1920x1080_font_aspect() {
     assert!(cols14 > rows14, "expected wide box with max_rows 14, got {}x{}", cols14, rows14);
     assert!(cols14 >= 40, "expected wide cols with max_rows 14, got {}x{}", cols14, rows14);
 }
+
+#[test]
+fn test_right_rail_border_aligned_header_focus_and_empty_chat_wrap() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Channel, Member, MemberId, Presence, Server, User, UserStatus};
+    use stoat_tui::state::{ActiveRail, AppState, Focus};
+    use stoat_tui::ui::theme::Theme;
+
+    let mut cfg = Config::default();
+    cfg.transparent_bg = true;
+    let mut state = AppState::new(cfg);
+    state.theme = Theme::from_config_with_transparency(&state.config.theme, true);
+    state.show_login_modal = false;
+    state.show_member_rail = true;
+    state.focus = Focus::Chat;
+
+    let server_id = "srv_ui".to_string();
+    let chan_id = "ch_general".to_string();
+    let user_id = "u_alice".to_string();
+
+    state.servers.push(Server {
+        id: server_id.clone(),
+        name: "MyServer".to_string(),
+        channels: vec![chan_id.clone()],
+        ..Default::default()
+    });
+    state.channels.insert(
+        chan_id.clone(),
+        Channel {
+            id: chan_id.clone(),
+            channel_type: "TextChannel".to_string(),
+            name: Some("General".to_string()),
+            server: Some(server_id.clone()),
+            ..Default::default()
+        },
+    );
+    state.users.insert(
+        user_id.clone(),
+        User {
+            id: user_id.clone(),
+            username: "alice".to_string(),
+            display_name: Some("Alice".to_string()),
+            status: Some(UserStatus {
+                presence: Some(Presence::Online),
+                text: None,
+            }),
+            ..Default::default()
+        },
+    );
+    state.members.insert(
+        server_id.clone(),
+        vec![Member {
+            id: MemberId {
+                server: server_id.clone(),
+                user: user_id.clone(),
+            },
+            nickname: None,
+            roles: Some(Vec::new()),
+            joined_at: None,
+            avatar: None,
+        }],
+    );
+    state.active_rail = ActiveRail::Server(server_id.clone());
+    state.active_server_id = Some(server_id);
+    state.active_channel_id = Some(chan_id);
+
+    // 1. Render unfocused Members rail at 95x22 (narrow enough to force empty-channel wrapping)
+    let backend = TestBackend::new(105, 22);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| {
+            stoat_tui::ui::render(f, &mut state);
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer().clone();
+
+    let mem_rect = state.rect_members;
+    assert!(mem_rect.width >= 16, "members rail should be visible: {:?}", mem_rect);
+
+    // Vertical divider │ across header and body rows
+    for y in mem_rect.top()..mem_rect.bottom() {
+        assert_eq!(
+            buf[(mem_rect.left(), y)].symbol(),
+            "│",
+            "expected vertical border │ at ({}, {})",
+            mem_rect.left(),
+            y
+        );
+    }
+
+    // Read a row helper
+    let row_text = |b: &ratatui::buffer::Buffer, y: u16, x0: u16, x1: u16| -> String {
+        (x0..x1).map(|x| b[(x, y)].symbol()).collect()
+    };
+
+    // Row 0 has # General and MEMBERS (1) aligned on the same row
+    let header_line = row_text(&buf, 0, state.rect_header.left(), state.rect_header.right());
+    let mem_row0 = row_text(&buf, 0, mem_rect.left(), mem_rect.right());
+    assert!(header_line.contains("General"), "header missing General: {:?}", header_line);
+    assert!(header_line.contains("Members"), "header missing Members toggle: {:?}", header_line);
+    assert!(mem_row0.contains("MEMBERS (1)"), "member rail row 0 missing MEMBERS (1): {:?}", mem_row0);
+    assert!(!mem_row0.contains("Alice"), "first member must not sit on header row: {:?}", mem_row0);
+
+    // Row 1 has horizontal divider ─ in member rail
+    let mem_row1 = row_text(&buf, 1, mem_rect.left(), mem_rect.right());
+    assert!(mem_row1.contains("─"), "member rail row 1 missing ─ divider: {:?}", mem_row1);
+    assert!(!mem_row1.contains("Alice"), "first member must not sit on divider row: {:?}", mem_row1);
+
+    // First member row starts strictly below row 1
+    let mut alice_y = None;
+    for y in 2..mem_rect.bottom() {
+        let line = row_text(&buf, y, mem_rect.left(), mem_rect.right());
+        if line.contains("Alice") {
+            alice_y = Some(y);
+            break;
+        }
+    }
+    assert!(alice_y.is_some() && alice_y.unwrap() >= 2, "Alice should appear below divider row");
+
+    // Empty-channel history text wraps across multiple lines instead of clipping mid-sentence
+    let chat_rect = state.rect_chat;
+    let chat_text: String = (chat_rect.top()..chat_rect.bottom())
+        .map(|y| row_text(&buf, y, chat_rect.left(), chat_rect.right()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let collapsed = chat_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        collapsed.contains("begin chatting!"),
+        "expected wrapped empty-channel text to retain 'begin chatting!', got: {:?}",
+        collapsed
+    );
+
+    let unfocused_border_fg = buf[(mem_rect.left(), 3)].fg;
+
+    // 2. Focus pane 4 (Focus::Members) and verify divider color highlights
+    state.focus = Focus::Members;
+    terminal
+        .draw(|f| {
+            stoat_tui::ui::render(f, &mut state);
+        })
+        .unwrap();
+    let focused_buf = terminal.backend().buffer().clone();
+    let focused_border_fg = focused_buf[(mem_rect.left(), 3)].fg;
+    assert_ne!(
+        unfocused_border_fg, focused_border_fg,
+        "focusing Focus::Members should visually highlight the │ divider"
+    );
+}
