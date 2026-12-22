@@ -6263,3 +6263,106 @@ fn test_should_suspend_for_picker_and_chat_attachment_badge_truncates() {
     // Right border of member rail immediately next to chat must remain │
     assert_eq!(buf[(state.rect_members.left(), state.rect_chat.top() + 1)].symbol(), "│");
 }
+
+#[test]
+fn test_reply_preview_resolves_custom_emojis_before_truncation_and_account_isolated() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Channel, Message, Server, User};
+    use stoat_tui::state::{ActiveRail, AppState};
+    use stoat_tui::ui::components::chat::format_reply_preview_snippet;
+
+    const EMOJI_ID: &str = "01H00000000000000000000ABC";
+    let mut cfg = Config::default();
+    cfg.transparent_bg = true;
+    let mut state = AppState::new(cfg);
+    state.show_login_modal = false;
+    state.show_member_rail = false;
+
+    // Different emoji names under the same ULID across two accounts
+    state.insert_emoji_in_account("primary", EMOJI_ID.to_string(), "catjam".to_string());
+    state.insert_emoji_in_account("selfhosted", EMOJI_ID.to_string(), "pepega".to_string());
+
+    // 1. Boundary truncation: resolving BEFORE truncating turns the 28-char :ULID: into :catjam:
+    // so max_chars=24 keeps :catjam: intact instead of slicing :01H0000...
+    let long_reply = format!("hello world :{}: end", EMOJI_ID);
+    let (snippet, missing) = format_reply_preview_snippet(
+        &long_reply,
+        state.emoji_cache_for_account("primary"),
+        24,
+    );
+    assert!(missing.is_empty());
+    assert!(snippet.contains(":catjam:"), "expected :catjam: resolved before truncation, got: {:?}", snippet);
+    assert!(!snippet.contains("01H000"), "raw/partial ULID must not leak into snippet: {:?}", snippet);
+
+    // 2. Account isolation on the same ULID
+    let (sec_snippet, _) = format_reply_preview_snippet(
+        &long_reply,
+        state.emoji_cache_for_account("selfhosted"),
+        40,
+    );
+    assert!(sec_snippet.contains(":pepega:"), "expected :pepega: for selfhosted account, got: {:?}", sec_snippet);
+    assert!(!sec_snippet.contains(":catjam:"));
+
+    // 3. Full chat render of a reply message on primary
+    state.servers.push(Server {
+        id: "srv_em".to_string(),
+        name: "EmoteSrv".to_string(),
+        channels: vec!["ch_em".to_string()],
+        ..Default::default()
+    });
+    state.channels.insert(
+        "ch_em".to_string(),
+        Channel {
+            id: "ch_em".to_string(),
+            channel_type: "TextChannel".to_string(),
+            name: Some("general".to_string()),
+            server: Some("srv_em".to_string()),
+            ..Default::default()
+        },
+    );
+    state.channel_accounts.insert("ch_em".to_string(), "primary".to_string());
+    state.users.insert(
+        "u_alice".to_string(),
+        User {
+            id: "u_alice".to_string(),
+            username: "Alice".to_string(),
+            ..Default::default()
+        },
+    );
+    state.messages.insert(
+        "ch_em".to_string(),
+        vec![
+            Message {
+                id: "01TESTMSG00000000000000010".to_string(),
+                channel: "ch_em".to_string(),
+                author: "u_alice".to_string(),
+                content: Some(format!("nice :{}:", EMOJI_ID)),
+                ..Default::default()
+            },
+            Message {
+                id: "01TESTMSG00000000000000011".to_string(),
+                channel: "ch_em".to_string(),
+                author: "u_alice".to_string(),
+                content: Some("agree!".to_string()),
+                replies: Some(vec!["01TESTMSG00000000000000010".to_string()]),
+                ..Default::default()
+            },
+        ],
+    );
+    state.active_rail = ActiveRail::Server("srv_em".to_string());
+    state.active_server_id = Some("srv_em".to_string());
+    state.active_channel_id = Some("ch_em".to_string());
+
+    let backend = TestBackend::new(90, 22);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+
+    let chat_txt: String = (state.rect_chat.top()..state.rect_chat.bottom())
+        .map(|y| (state.rect_chat.left()..state.rect_chat.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(chat_txt.contains("╭─ @Alice: nice :catjam:"), "reply preview should show resolved emoji: {:?}", chat_txt);
+    assert!(!chat_txt.contains(EMOJI_ID), "raw emoji ULID must not appear in rendered chat: {:?}", chat_txt);
+}

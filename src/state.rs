@@ -301,6 +301,7 @@ pub struct AppState {
 
     // Custom emoji resolution cache (emoji_id -> name) + negative cache
     pub emoji_cache: HashMap<String, String>,
+    pub account_emoji_caches: HashMap<String, HashMap<String, String>>,
     pub emoji_missing: HashSet<String>,
     pub pending_emoji_fetches: Arc<Mutex<HashSet<String>>>,
     pub emoji_fetch_tx: Option<mpsc::UnboundedSender<(String, String)>>,
@@ -507,6 +508,7 @@ impl AppState {
             pending_user_fetches: Arc::new(Mutex::new(HashSet::new())),
             user_fetch_tx: None,
             emoji_cache: HashMap::new(),
+            account_emoji_caches: HashMap::new(),
             emoji_missing: HashSet::new(),
             pending_emoji_fetches: Arc::new(Mutex::new(HashSet::new())),
             emoji_fetch_tx: None,
@@ -1024,6 +1026,39 @@ impl AppState {
     /// Returns the peer user ID for a 1-on-1 `DirectMessage` channel by filtering
     /// `channel.recipients` against the owning account's `current_user.id`
     /// (never another account's ID and never blindly selecting self).
+    pub fn insert_emoji_in_account(&mut self, account_id: &str, id: String, name: String) {
+        self.emoji_missing.remove(&id);
+        self.emoji_cache.insert(id.clone(), name.clone());
+        self.account_emoji_caches
+            .entry(account_id.to_string())
+            .or_default()
+            .insert(id, name);
+    }
+
+    pub fn remove_emoji_in_account(&mut self, account_id: &str, id: &str) {
+        self.emoji_missing.remove(id);
+        self.emoji_cache.remove(id);
+        if let Some(map) = self.account_emoji_caches.get_mut(account_id) {
+            map.remove(id);
+        }
+    }
+
+    /// Returns the emoji cache scoped to `account_id` when populated,
+    /// falling back to the global `emoji_cache` only when no account map exists.
+    pub fn emoji_cache_for_account(&self, account_id: &str) -> &HashMap<String, String> {
+        self.account_emoji_caches
+            .get(account_id)
+            .unwrap_or(&self.emoji_cache)
+    }
+
+    pub fn resolve_custom_emojis_for_account(
+        &self,
+        account_id: &str,
+        text: &str,
+    ) -> (String, Vec<String>) {
+        resolve_custom_emojis_in_text(text, self.emoji_cache_for_account(account_id))
+    }
+
     pub fn dm_peer_id_for_channel(&self, channel: &Channel) -> Option<String> {
         if channel.channel_type != "DirectMessage" {
             return None;

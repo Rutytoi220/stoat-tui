@@ -8,6 +8,33 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Widget};
 
+/// Resolves `:ULID:` custom emojis using `emoji_cache` **before** flattening newlines
+/// and truncating to `max_chars`, so tokens near the truncation boundary never get
+/// sliced into partial raw ULIDs.
+pub fn format_reply_preview_snippet(
+    raw: &str,
+    emoji_cache: &std::collections::HashMap<String, String>,
+    max_chars: usize,
+) -> (String, Vec<String>) {
+    let (resolved, missing) = crate::state::resolve_custom_emojis_in_text(raw, emoji_cache);
+    let single_line = resolved
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let chars: Vec<char> = single_line.chars().collect();
+    let snippet = if chars.len() <= max_chars || max_chars == 0 {
+        single_line
+    } else if max_chars == 1 {
+        "…".to_string()
+    } else {
+        let mut s: String = chars[..max_chars - 1].iter().collect();
+        s.push('…');
+        s
+    };
+    (snippet, missing)
+}
+
 pub struct ChatFeed<'a> {
     state: &'a mut AppState,
 }
@@ -248,6 +275,68 @@ impl<'a> Widget for ChatFeed<'a> {
             prev_author = Some(msg.author.clone());
             prev_ts_ms = msg_ts_ms;
 
+            let msg_acc = self.state.account_for_channel(&msg.channel).to_string();
+
+            // 0. Reply previews (resolved with account-scoped custom emojis BEFORE flattening/truncation)
+            if let Some(ref reply_ids) = msg.replies {
+                if !reply_ids.is_empty() {
+                    let preview_budget = (max_line_w as usize).saturating_sub(if is_compact { 10 } else { 14 }).max(12);
+                    for rid in reply_ids.iter().take(2) {
+                        let (r_author, r_snippet) = if let Some(ref_msg) = msgs.iter().find(|m| &m.id == rid) {
+                            let r_user = self.state.resolve_user(&ref_msg.author).cloned();
+                            let a_name = if let Some(ref m) = ref_msg.masquerade {
+                                m.name.clone().unwrap_or_else(|| "Anonymous".to_string())
+                            } else if let Some(ref u) = r_user {
+                                u.name().to_string()
+                            } else {
+                                format!("User {}", &ref_msg.author[..ref_msg.author.len().min(6)])
+                            };
+                            let raw_reply = ref_msg.content.as_deref().unwrap_or("");
+                            let snippet = if raw_reply.trim().is_empty() {
+                                if ref_msg.attachments.as_ref().map(|a| !a.is_empty()).unwrap_or(false) {
+                                    "[attachment]".to_string()
+                                } else {
+                                    "(empty message)".to_string()
+                                }
+                            } else {
+                                let (sn, missing_eids) = format_reply_preview_snippet(
+                                    raw_reply,
+                                    self.state.emoji_cache_for_account(&msg_acc),
+                                    preview_budget,
+                                );
+                                if !missing_eids.is_empty() {
+                                    if let Some(ref tx) = self.state.emoji_fetch_tx {
+                                        if let Ok(mut pending) = self.state.pending_emoji_fetches.lock() {
+                                            for eid in missing_eids {
+                                                if !self.state.emoji_missing.contains(&eid) && pending.insert(eid.clone()) {
+                                                    let _ = tx.send((msg_acc.clone(), eid));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                sn
+                            };
+                            (a_name, snippet)
+                        } else {
+                            ("Reply".to_string(), "Original message unavailable".to_string())
+                        };
+                        let leader = if is_compact { " ↪ " } else { "    ╭─ " };
+                        rendered_items.push(ChatRenderItem::Line(Line::from(vec![
+                            Span::styled(leader, Style::default().fg(Color::Rgb(85, 88, 100))),
+                            Span::styled(
+                                format!("@{}: ", r_author),
+                                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                r_snippet,
+                                Style::default().fg(theme.muted).add_modifier(Modifier::ITALIC),
+                            ),
+                        ])));
+                    }
+                }
+            }
+
             if !is_grouped {
                 // 1. Author header line (resolved from cache or fetched asynchronously)
                 let user = self.state.resolve_user(&msg.author).cloned();
@@ -289,10 +378,9 @@ impl<'a> Widget for ChatFeed<'a> {
             let content = msg.content.as_deref().unwrap_or("");
             if !content.trim().is_empty() {
                 let (resolved_content, uncached_emojis) =
-                    crate::state::resolve_custom_emojis_in_text(content, &self.state.emoji_cache);
+                    self.state.resolve_custom_emojis_for_account(&msg_acc, content);
                 if !uncached_emojis.is_empty() {
                     if let Some(ref tx) = self.state.emoji_fetch_tx {
-                        let msg_acc = self.state.account_for_channel(&msg.channel).to_string();
                         if let Ok(mut pending) = self.state.pending_emoji_fetches.lock() {
                             for eid in uncached_emojis {
                                 if !self.state.emoji_missing.contains(&eid) && pending.insert(eid.clone()) {

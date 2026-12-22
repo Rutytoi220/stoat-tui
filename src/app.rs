@@ -1431,8 +1431,7 @@ impl App {
             AppEvent::ServerEmojisFetched { server_id, emojis } => {
                 for e in emojis {
                     if !e.name.trim().is_empty() {
-                        self.state.emoji_missing.remove(&e.id);
-                        self.state.emoji_cache.insert(e.id, e.name);
+                        self.state.insert_emoji_in_account(account_id, e.id, e.name);
                     }
                 }
                 self.state.fetched_emoji_servers.insert(server_id);
@@ -1442,8 +1441,7 @@ impl App {
                     pending.remove(&e.id);
                 }
                 if !e.name.trim().is_empty() {
-                    self.state.emoji_missing.remove(&e.id);
-                    self.state.emoji_cache.insert(e.id, e.name);
+                    self.state.insert_emoji_in_account(account_id, e.id, e.name);
                 } else {
                     self.state.emoji_missing.insert(e.id);
                 }
@@ -3572,8 +3570,7 @@ impl App {
 
                     for e in emojis {
                         if !e.name.trim().is_empty() {
-                            self.state.emoji_missing.remove(&e.id);
-                            self.state.emoji_cache.insert(e.id, e.name);
+                            self.state.insert_emoji_in_account(account_id, e.id, e.name);
                         }
                     }
 
@@ -3814,13 +3811,11 @@ impl App {
                 }
                 ServerMessage::EmojiCreate(emoji) => {
                     if !emoji.name.trim().is_empty() {
-                        self.state.emoji_missing.remove(&emoji.id);
-                        self.state.emoji_cache.insert(emoji.id, emoji.name);
+                        self.state.insert_emoji_in_account(account_id, emoji.id, emoji.name);
                     }
                 }
                 ServerMessage::EmojiDelete { id } => {
-                    self.state.emoji_cache.remove(&id);
-                    self.state.emoji_missing.remove(&id);
+                    self.state.remove_emoji_in_account(account_id, &id);
                 }
                 ServerMessage::VoiceChannelJoin { id, user } => {
                     let _ = self.state.resolve_user_in_account(account_id, &user);
