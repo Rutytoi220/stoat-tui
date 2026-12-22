@@ -414,6 +414,80 @@ impl DeltaClient {
         self.login_email(email, password).await
     }
 
+    /// Second-step MFA login (`POST /auth/session/login`) supporting `Totp`, `Recovery`, and `Password`.
+    /// Never logs `mfa_ticket`, `totp_code`, `recovery_code`, `password`, or returned session tokens.
+    pub async fn login_with_mfa(
+        &self,
+        ticket: &str,
+        mfa_response: crate::api::models::MfaResponsePayload,
+    ) -> Result<LoginResponse> {
+        let url = format!("{}/auth/session/login", self.api_url.trim_end_matches('/'));
+        log_info!("POST {} (MFA verification attempt)", url);
+
+        let sanitized_response = match mfa_response {
+            crate::api::models::MfaResponsePayload::Totp { totp_code } => {
+                crate::api::models::MfaResponsePayload::Totp {
+                    totp_code: crate::api::models::sanitize_totp_code(&totp_code),
+                }
+            }
+            crate::api::models::MfaResponsePayload::Recovery { recovery_code } => {
+                crate::api::models::MfaResponsePayload::Recovery {
+                    recovery_code: recovery_code.trim().to_string(),
+                }
+            }
+            crate::api::models::MfaResponsePayload::Password { password } => {
+                crate::api::models::MfaResponsePayload::Password { password }
+            }
+        };
+
+        let payload = crate::api::models::MfaLoginPayload {
+            mfa_ticket: ticket.to_string(),
+            mfa_response: sanitized_response,
+            friendly_name: "stoat-tui".to_string(),
+        };
+
+        let mut anon_headers = HeaderMap::new();
+        anon_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        let resp = self
+            .client
+            .post(&url)
+            .headers(anon_headers)
+            .json(&payload)
+            .send()
+            .await
+            .with_context(|| format!("Failed to connect to API server at {}", url))?;
+
+        let status = resp.status();
+        let raw_body = resp.text().await.unwrap_or_default();
+        log_info!("POST {} (MFA verify) -> Status: {}", url, status);
+
+        if !status.is_success() {
+            if let Some(structured) = Self::format_structured_auth_error(status, &raw_body) {
+                log_warn!("MFA verification failed: {}", structured);
+                return Err(anyhow!(structured));
+            }
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(anyhow!(
+                    "Too many verification attempts — please wait and try again (HTTP 429)"
+                ));
+            }
+            return Err(anyhow!("MFA verification failed (HTTP {})", status.as_u16()));
+        }
+
+        if let Ok(resp_login) = serde_json::from_str::<LoginResponse>(&raw_body) {
+            return Ok(resp_login);
+        }
+        if let Ok(direct) = serde_json::from_str::<DirectLoginSuccess>(&raw_body) {
+            return Ok(LoginResponse::Success {
+                token: direct.token,
+                user_id: direct.user_id,
+                _id: direct._id,
+            });
+        }
+        Err(anyhow!("Unexpected MFA login response format (HTTP {})", status.as_u16()))
+    }
+
     pub async fn verify_mfa_totp(&self, ticket: &str, code: &str) -> Result<LoginResponse> {
         let url = format!("{}/auth/session/login", self.api_url);
         log_info!("POST {} (verifying MFA TOTP code)", url);

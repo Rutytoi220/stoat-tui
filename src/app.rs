@@ -675,14 +675,54 @@ impl App {
             } => {
                 self.handle_account_login_success(api_url, token, is_bot, add_to_existing).await;
             }
-            AppEvent::ApiMfaRequired { ticket, allowed_methods: _ } => {
+            AppEvent::ApiMfaRequired { ticket, allowed_methods } => {
+                use crate::api::models::MfaMethod;
+                let mut methods: Vec<MfaMethod> = allowed_methods
+                    .iter()
+                    .map(|s| MfaMethod::parse_str(s))
+                    .filter(|m| m.is_supported())
+                    .collect();
+                // Preserve priority ordering: Totp -> Recovery -> Password
+                methods.sort_by_key(|m| match m {
+                    MfaMethod::Totp => 0,
+                    MfaMethod::Recovery => 1,
+                    MfaMethod::Password => 2,
+                    MfaMethod::Unknown => 3,
+                });
+                methods.dedup();
+                if methods.is_empty() && allowed_methods.is_empty() {
+                    methods.push(MfaMethod::Totp);
+                }
                 self.state.login_loading = false;
-                self.state.login_error = None;
+                self.state.login_mfa_methods = methods;
+                self.state.login_mfa_selected = 0;
+                self.state.login_error = if self.state.login_mfa_methods.is_empty() {
+                    Some("No supported 2FA methods returned by server".to_string())
+                } else {
+                    None
+                };
                 self.state.login_step = LoginStep::TotpChallenge { ticket };
                 self.state.login_totp_input.clear();
             }
+            AppEvent::ApiMfaFailed(err) => {
+                // Single-use ticket handling: immediately wipe consumed/dead ticket so it is never reused
+                self.state.login_loading = false;
+                if let LoginStep::TotpChallenge { ref mut ticket } = self.state.login_step {
+                    ticket.clear();
+                }
+                self.state.login_totp_input.clear();
+                self.state.login_error = Some(err.clone());
+                self.state.set_status(format!("2FA failed: {}", err));
+            }
             AppEvent::ApiLoginFailure(err) => {
                 self.state.login_loading = false;
+                // If Step 1 re-mint fails during MFA retry, bounce cleanly back to Credentials
+                if matches!(self.state.login_step, LoginStep::TotpChallenge { .. }) {
+                    self.state.login_step = LoginStep::Credentials;
+                    self.state.login_totp_input.clear();
+                    self.state.login_mfa_methods.clear();
+                    self.state.login_mfa_selected = 0;
+                }
                 self.state.set_status(format!("Login failed: {}", err));
                 self.state.login_error = Some(err);
             }
@@ -1395,9 +1435,9 @@ impl App {
         self.state.login_error = None;
         self.state.login_step = LoginStep::Credentials;
         self.state.login_email_input.clear();
-        self.state.login_password_input.clear();
-        self.state.login_totp_input.clear();
-        self.state.login_token_input.clear();
+        self.state.clear_login_secrets();
+        self.state.login_email_input.clear();
+        self.state.login_step = LoginStep::Credentials;
         self.state.show_login_modal = false;
         self.state.is_demo_mode = false;
         self.state.clear_mock_data();
@@ -1885,28 +1925,78 @@ impl App {
         // 2. If Login Modal is open
         if self.state.show_login_modal {
             if let LoginStep::TotpChallenge { ticket } = self.state.login_step.clone() {
+                use crate::api::models::{MfaMethod, MfaResponsePayload};
+                let method = self.state.active_mfa_method();
                 match key.code {
                     KeyCode::Esc => {
                         self.state.login_step = LoginStep::Credentials;
                         self.state.login_error = None;
-                        self.state.login_totp_input.clear();
+                        self.state.clear_login_secrets();
+                    }
+                    KeyCode::Tab | KeyCode::Right => {
+                        self.state.cycle_mfa_method(1);
+                    }
+                    KeyCode::BackTab | KeyCode::Left => {
+                        self.state.cycle_mfa_method(-1);
                     }
                     KeyCode::Backspace => {
                         self.state.login_totp_input.pop();
                     }
-                    KeyCode::Char(c) if c.is_ascii_digit() && self.state.login_totp_input.len() < 8 => {
+                    KeyCode::Char(c) if method == MfaMethod::Totp => {
+                        if (c.is_ascii_digit() || c == ' ' || c == '-')
+                            && self.state.login_totp_input.len() < 12
+                        {
+                            self.state.login_totp_input.push(c);
+                        }
+                    }
+                    KeyCode::Char(c)
+                        if matches!(method, MfaMethod::Recovery | MfaMethod::Password)
+                            && !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
                         self.state.login_totp_input.push(c);
                     }
                     KeyCode::Enter => {
-                        let code = self.state.login_totp_input.trim().to_string();
-                        if code.is_empty() {
-                            self.state.login_error = Some("Please enter your 6-digit TOTP code".to_string());
+                        if !method.is_supported() {
+                            self.state.login_error =
+                                Some("No supported 2FA method available".to_string());
                             return;
                         }
-                        if code.len() < 6 {
-                            self.state.login_error = Some("TOTP code must be at least 6 digits".to_string());
-                            return;
-                        }
+                        let raw_input = self.state.login_totp_input.clone();
+                        let mfa_payload = match method {
+                            MfaMethod::Totp => {
+                                let clean = crate::api::models::sanitize_totp_code(&raw_input);
+                                if clean.is_empty() {
+                                    self.state.login_error =
+                                        Some("Please enter your 6-digit TOTP code".to_string());
+                                    return;
+                                }
+                                if clean.len() < 6 {
+                                    self.state.login_error =
+                                        Some("TOTP code must be at least 6 digits".to_string());
+                                    return;
+                                }
+                                MfaResponsePayload::Totp { totp_code: clean }
+                            }
+                            MfaMethod::Recovery => {
+                                let clean = raw_input.trim().to_string();
+                                if clean.is_empty() {
+                                    self.state.login_error =
+                                        Some("Please enter your recovery code".to_string());
+                                    return;
+                                }
+                                MfaResponsePayload::Recovery { recovery_code: clean }
+                            }
+                            MfaMethod::Password => {
+                                if raw_input.is_empty() {
+                                    self.state.login_error =
+                                        Some("Please enter your password".to_string());
+                                    return;
+                                }
+                                MfaResponsePayload::Password { password: raw_input }
+                            }
+                            MfaMethod::Unknown => return,
+                        };
 
                         self.state.login_loading = true;
                         self.state.login_error = None;
@@ -1918,35 +2008,94 @@ impl App {
                             DeltaClient::normalize_url_str(target_api)
                         };
                         let add_to_existing = self.state.login_add_account;
+                        let email_ram = self.state.login_email_input.trim().to_string();
+                        let password_ram = self.state.login_password_input.clone();
                         let tx = self.event_tx.clone();
-                        let ticket_clone = ticket.clone();
+                        let ticket_clone = ticket;
 
                         tokio::spawn(async move {
                             let resolved_api_url =
                                 DeltaClient::normalize_and_probe_api_url(&api_url).await;
                             let client = DeltaClient::new(resolved_api_url.clone(), None, false);
-                            match client.verify_mfa_totp(&ticket_clone, &code).await {
+
+                            // Single-use ticket handling: if the previous ticket was consumed/cleared,
+                            // transparently perform Step 1 using ephemeral RAM credentials to mint a fresh ticket.
+                            let effective_ticket = if ticket_clone.is_empty() {
+                                if email_ram.is_empty() || password_ram.is_empty() {
+                                    let _ = tx
+                                        .send(AppEvent::ApiLoginFailure(
+                                            "MFA ticket expired — please log in again".to_string(),
+                                        ))
+                                        .await;
+                                    return;
+                                }
+                                match client.login_email(&email_ram, &password_ram).await {
+                                    Ok(LoginResponse::MFA { ticket: fresh, .. }) => fresh,
+                                    Ok(LoginResponse::Success { token, .. }) => {
+                                        let _ = tx
+                                            .send(AppEvent::AccountLoginSuccess {
+                                                api_url: resolved_api_url,
+                                                token: token.trim().to_string(),
+                                                is_bot: false,
+                                                add_to_existing,
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                    Ok(LoginResponse::Disabled) => {
+                                        let _ = tx
+                                            .send(AppEvent::ApiLoginFailure(
+                                                "Account is disabled".to_string(),
+                                            ))
+                                            .await;
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        let _ = tx
+                                            .send(AppEvent::ApiLoginFailure(e.to_string()))
+                                            .await;
+                                        return;
+                                    }
+                                }
+                            } else {
+                                ticket_clone
+                            };
+
+                            match client.login_with_mfa(&effective_ticket, mfa_payload).await {
                                 Ok(LoginResponse::Success { token, .. }) => {
                                     let trimmed = token.trim().to_string();
-                                    log_info!("MFA TOTP verification succeeded on {}!", resolved_api_url);
-                                    let _ = tx.send(AppEvent::AccountLoginSuccess {
-                                        api_url: resolved_api_url,
-                                        token: trimmed,
-                                        is_bot: false,
-                                        add_to_existing,
-                                    }).await;
+                                    log_info!("MFA verification succeeded on {}!", resolved_api_url);
+                                    let _ = tx
+                                        .send(AppEvent::AccountLoginSuccess {
+                                            api_url: resolved_api_url,
+                                            token: trimmed,
+                                            is_bot: false,
+                                            add_to_existing,
+                                        })
+                                        .await;
                                 }
                                 Ok(LoginResponse::MFA { ticket: new_ticket, allowed_methods }) => {
-                                    let _ = tx.send(AppEvent::ApiMfaRequired {
-                                        ticket: new_ticket,
-                                        allowed_methods,
-                                    }).await;
+                                    let _ = tx
+                                        .send(AppEvent::ApiMfaRequired {
+                                            ticket: new_ticket,
+                                            allowed_methods,
+                                        })
+                                        .await;
                                 }
                                 Ok(LoginResponse::Disabled) => {
-                                    let _ = tx.send(AppEvent::ApiLoginFailure("Account is disabled".to_string())).await;
+                                    let _ = tx
+                                        .send(AppEvent::ApiLoginFailure(
+                                            "Account is disabled".to_string(),
+                                        ))
+                                        .await;
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(AppEvent::ApiLoginFailure(e.to_string())).await;
+                                    let _ = tx
+                                        .send(AppEvent::ApiMfaFailed(format!(
+                                            "{} — enter a fresh code to retry",
+                                            e
+                                        )))
+                                        .await;
                                 }
                             }
                         });

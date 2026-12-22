@@ -190,7 +190,8 @@ impl<'a> Widget for LoginModal<'a> {
         let mut cur_y = inner.top();
 
         if is_totp {
-            // TOTP 2FA Challenge Screen
+            // 2FA / MFA Challenge Screen (Totp / Recovery / Password)
+            let method = self.state.active_mfa_method();
             crate::ui::write_str(
                 buf,
                 inner,
@@ -201,17 +202,49 @@ impl<'a> Widget for LoginModal<'a> {
             );
             cur_y += 2;
 
+            // Method selector tabs when server allows multiple methods
+            if !self.state.login_mfa_methods.is_empty() {
+                let mut mx = start_x;
+                for (idx, m) in self.state.login_mfa_methods.iter().enumerate() {
+                    let is_sel = idx == self.state.login_mfa_selected;
+                    let pill = format!(" [ {} ] ", m.label());
+                    let style = if is_sel {
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(theme.primary)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.muted).bg(theme.modal_bg)
+                    };
+                    mx = crate::ui::write_str(buf, inner, mx, cur_y, &pill, style);
+                    mx += 1;
+                }
+                cur_y += 2;
+            }
+
+            let prompt_msg = match method {
+                crate::api::models::MfaMethod::Totp => {
+                    "Enter the 6-digit code from your authenticator app:"
+                }
+                crate::api::models::MfaMethod::Recovery => {
+                    "Enter one of your recovery codes (masked):"
+                }
+                crate::api::models::MfaMethod::Password => {
+                    "Confirm your account password (masked):"
+                }
+                crate::api::models::MfaMethod::Unknown => "No supported 2FA method available:",
+            };
             crate::ui::write_str(
                 buf,
                 inner,
                 start_x,
                 cur_y,
-                "Enter the 6-digit code from your authenticator app:",
+                prompt_msg,
                 Style::default().fg(theme.muted),
             );
             cur_y += 2;
 
-            let box_w = 24.min(inner.width.saturating_sub(4));
+            let box_w = 32.min(inner.width.saturating_sub(4));
             let has_error = self.state.login_error.is_some();
             let box_bg = if has_error {
                 Color::Rgb(45, 20, 25)
@@ -225,32 +258,55 @@ impl<'a> Widget for LoginModal<'a> {
 
             let code = &self.state.login_totp_input;
             let mut cx = start_x + 2;
+            let mask_input = matches!(
+                method,
+                crate::api::models::MfaMethod::Recovery | crate::api::models::MfaMethod::Password
+            );
 
-            for (idx, ch) in code.chars().enumerate() {
-                if idx == 3 && cx + 1 < start_x + box_w {
-                    cx += 2;
+            if mask_input {
+                for _ in code.chars() {
+                    if cx < start_x + box_w.saturating_sub(1) {
+                        let fg = if has_error { Color::Rgb(255, 120, 120) } else { Color::White };
+                        crate::ui::put_cell(buf, inner, cx, cur_y, '•', Style::default().fg(fg).bg(box_bg).add_modifier(Modifier::BOLD));
+                        cx += 1;
+                    }
                 }
-                if cx < start_x + box_w {
-                    let fg = if has_error { Color::Rgb(255, 120, 120) } else { Color::White };
-                    crate::ui::put_cell(buf, inner, cx, cur_y, ch, Style::default().fg(fg).bg(box_bg).add_modifier(Modifier::BOLD));
-                    cx += 2;
+            } else {
+                for (idx, ch) in code.chars().enumerate() {
+                    if idx == 3 && ch.is_ascii_digit() && cx + 1 < start_x + box_w {
+                        cx += 2;
+                    }
+                    if cx < start_x + box_w {
+                        let fg = if has_error { Color::Rgb(255, 120, 120) } else { Color::White };
+                        crate::ui::put_cell(buf, inner, cx, cur_y, ch, Style::default().fg(fg).bg(box_bg).add_modifier(Modifier::BOLD));
+                        cx += 2;
+                    }
                 }
             }
 
-            if code.len() < 8 && cx < start_x + box_w {
-                if code.len() == 3 {
-                    cx += 2;
-                }
+            if cx < start_x + box_w {
                 let bg = if has_error { Color::Rgb(255, 100, 100) } else { Color::White };
                 crate::ui::put_cell(buf, inner, cx, cur_y, ' ', Style::default().bg(bg).fg(Color::Black));
             }
 
-            cur_y += 3;
+            cur_y += 2;
+
+            if let Some(ref err) = self.state.login_error {
+                crate::ui::write_str(
+                    buf,
+                    inner,
+                    start_x,
+                    cur_y,
+                    err,
+                    Style::default().fg(Color::Rgb(255, 90, 90)).add_modifier(Modifier::BOLD),
+                );
+                cur_y += 2;
+            }
 
             let verify_btn = if self.state.login_loading {
-                "[ Verifying code... Please wait ]"
+                "[ Verifying... Please wait ]"
             } else {
-                "[ Verify Code (Enter) ]"
+                "[ Verify (Enter) ]"
             };
 
             let bx = crate::ui::write_str(
@@ -261,7 +317,7 @@ impl<'a> Widget for LoginModal<'a> {
                 verify_btn,
                 Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
             );
-            crate::ui::write_str(buf, inner, bx, cur_y, "  [ Back to Login (Esc) ]", Style::default().fg(theme.muted));
+            crate::ui::write_str(buf, inner, bx, cur_y, "  [ Tab: Method • Esc: Back ]", Style::default().fg(theme.muted));
         } else {
             // 1. Tab Bar
             let tabs = [

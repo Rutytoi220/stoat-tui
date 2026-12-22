@@ -108,6 +108,83 @@ pub struct LoginPayload {
     pub friendly_name: String,
 }
 
+/// Supported MFA verification methods returned in `ResponseLogin::MFA`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MfaMethod {
+    Totp,
+    Recovery,
+    Password,
+    #[serde(other)]
+    Unknown,
+}
+
+impl MfaMethod {
+    pub fn parse_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "totp" => Self::Totp,
+            "recovery" => Self::Recovery,
+            "password" => Self::Password,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Totp => "TOTP Code",
+            Self::Recovery => "Recovery Code",
+            Self::Password => "Password",
+            Self::Unknown => "Unsupported",
+        }
+    }
+
+    pub fn is_supported(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
+/// Strips whitespace and hyphens from pasted TOTP codes (e.g. `"123 456"` -> `"123456"`).
+pub fn sanitize_totp_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect()
+}
+
+/// Verified `mfa_response` payload variants accepted by `POST /auth/session/login`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MfaResponsePayload {
+    Totp { totp_code: String },
+    Recovery { recovery_code: String },
+    Password { password: String },
+}
+
+impl std::fmt::Debug for MfaResponsePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Totp { .. } => f.write_str("MfaResponsePayload::Totp(<redacted>)"),
+            Self::Recovery { .. } => f.write_str("MfaResponsePayload::Recovery(<redacted>)"),
+            Self::Password { .. } => f.write_str("MfaResponsePayload::Password(<redacted>)"),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MfaLoginPayload {
+    pub mfa_ticket: String,
+    pub mfa_response: MfaResponsePayload,
+    pub friendly_name: String,
+}
+
+impl std::fmt::Debug for MfaLoginPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaLoginPayload")
+            .field("mfa_ticket", &"<redacted>")
+            .field("mfa_response", &self.mfa_response)
+            .field("friendly_name", &self.friendly_name)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MfaSessionLoginPayload {
     pub mfa_ticket: String,

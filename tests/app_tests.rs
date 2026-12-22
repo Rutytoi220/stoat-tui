@@ -5047,6 +5047,133 @@ async fn test_milestone2_contacts_linking_endpoint_tabs_and_composer_target() {
 }
 
 #[tokio::test]
+async fn test_mfa_full_flow_recovery_masking_single_use_ticket_and_esc_wipe() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{MfaMethod, MfaResponsePayload};
+    use stoat_tui::api::DeltaClient;
+    use stoat_tui::event::AppEvent;
+    use stoat_tui::state::LoginStep;
+    use stoat_tui::ui;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Mock server for Step 1 (MFA challenge), failed Step 2 (consumed ticket),
+    //    Step 1 fresh ticket re-mint, and Recovery code Step 2 success.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server_handle = tokio::spawn(async move {
+        // Req 1: Step 2 TOTP with pasted "123 456" -> stripped to "123456" -> InvalidCode (400)
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("\"mfa_ticket\":\"ticket_1\""), "Missing ticket_1: {}", req);
+            assert!(req.contains("\"totp_code\":\"123456\""), "TOTP spaces not stripped: {}", req);
+            let body = r#"{"type":"InvalidCode"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        // Req 2: Recovery code -> Success
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("\"mfa_ticket\":\"ticket_2\""), "Missing ticket_2: {}", req);
+            assert!(req.contains("\"recovery_code\":\"REC-9999\""), "Missing recovery_code: {}", req);
+            let body = r#"{"result":"Success","token":"tok_mfa_ok","user_id":"u_mfa"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        // Req 3: HTTP 429 rate limit
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"type":"TooManyRequests"}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let client = DeltaClient::new(api_url.clone(), None, false);
+    let err1 = client
+        .login_with_mfa("ticket_1", MfaResponsePayload::Totp { totp_code: "123 456".into() })
+        .await
+        .unwrap_err();
+    assert!(err1.to_string().to_lowercase().contains("invalid"), "Unexpected err1: {}", err1);
+
+    let ok2 = client
+        .login_with_mfa("ticket_2", MfaResponsePayload::Recovery { recovery_code: "REC-9999".into() })
+        .await
+        .unwrap();
+    assert!(matches!(ok2, stoat_tui::api::models::LoginResponse::Success { token, .. } if token == "tok_mfa_ok"));
+
+    let err429 = client
+        .login_with_mfa("ticket_3", MfaResponsePayload::Totp { totp_code: "654321".into() })
+        .await
+        .unwrap_err();
+    assert!(err429.to_string().contains("429") || err429.to_string().to_lowercase().contains("too many"));
+    server_handle.await.unwrap();
+
+    // 2. UI state machine: Tab switches Totp -> Recovery, masks input, ApiMfaFailed clears dead ticket, Esc wipes secrets
+    let (mut cfg, _guard) = isolated_config(None);
+    cfg.transparent_bg = true;
+    cfg.transparent_modals = false;
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+    app.state.show_login_modal = true;
+    app.state.login_email_input = "user@example.com".into();
+    app.state.login_password_input = "super_secret_pw".into();
+
+    app.handle_event(AppEvent::ApiMfaRequired {
+        ticket: "dead_ticket_xyz".into(),
+        allowed_methods: vec!["Recovery".into(), "Totp".into()],
+    })
+    .await;
+    // Defaults to Totp priority even when Recovery comes first
+    assert_eq!(app.state.active_mfa_method(), MfaMethod::Totp);
+
+    // Tab switches to Recovery and masks input with '•'
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))).await;
+    assert_eq!(app.state.active_mfa_method(), MfaMethod::Recovery);
+    for ch in "REC-1234".chars() {
+        app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))).await;
+    }
+    let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
+    term.draw(|f| ui::render(f, &mut app.state)).unwrap();
+    let buf_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(!buf_text.contains("REC-1234"), "Recovery code must be masked in rendered buffer");
+    assert!(buf_text.contains("••••"), "Masked dots must appear for recovery code");
+
+    // ApiMfaFailed immediately clears the single-use ticket
+    app.handle_event(AppEvent::ApiMfaFailed("Invalid 2FA code".into())).await;
+    assert!(matches!(&app.state.login_step, LoginStep::TotpChallenge { ticket } if ticket.is_empty()));
+    assert!(app.state.login_totp_input.is_empty());
+
+    // Esc returns to Credentials and wipes ephemeral secrets
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))).await;
+    assert!(matches!(app.state.login_step, LoginStep::Credentials));
+    assert!(app.state.login_password_input.is_empty());
+    assert!(app.state.login_totp_input.is_empty());
+    assert!(app.state.config.transparent_bg);
+    assert!(!app.state.config.transparent_modals);
+}
+
+#[tokio::test]
 async fn test_v_key_opens_camera_picker_and_stops_active_camera() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use stoat_tui::state::ScreenPickerMode;

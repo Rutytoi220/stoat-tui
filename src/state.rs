@@ -232,6 +232,8 @@ pub struct AppState {
     pub login_email_input: String,
     pub login_password_input: String,
     pub login_totp_input: String,
+    pub login_mfa_methods: Vec<crate::api::models::MfaMethod>,
+    pub login_mfa_selected: usize,
     pub login_token_input: String,
     pub login_api_input: String,
     pub login_add_account: bool,
@@ -434,6 +436,8 @@ impl AppState {
             login_email_input: String::new(),
             login_password_input: String::new(),
             login_totp_input: String::new(),
+            login_mfa_methods: Vec::new(),
+            login_mfa_selected: 0,
             login_token_input: String::new(),
             login_api_input: initial_api,
             login_add_account: has_token,
@@ -530,6 +534,36 @@ impl AppState {
 
     pub fn set_status(&mut self, text: impl Into<String>) {
         self.status_message = Some((text.into(), Utc::now()));
+    }
+
+    pub fn active_mfa_method(&self) -> crate::api::models::MfaMethod {
+        self.login_mfa_methods
+            .get(self.login_mfa_selected)
+            .copied()
+            .unwrap_or(crate::api::models::MfaMethod::Totp)
+    }
+
+    pub fn cycle_mfa_method(&mut self, delta: i32) {
+        let len = self.login_mfa_methods.len();
+        if len <= 1 {
+            return;
+        }
+        let next = (self.login_mfa_selected as i32 + delta).rem_euclid(len as i32) as usize;
+        self.login_mfa_selected = next;
+        self.login_totp_input.clear();
+        self.login_error = None;
+    }
+
+    /// Explicitly zeros and clears all ephemeral login secrets from RAM.
+    pub fn clear_login_secrets(&mut self) {
+        self.login_password_input.clear();
+        self.login_totp_input.clear();
+        self.login_token_input.clear();
+        self.login_mfa_methods.clear();
+        self.login_mfa_selected = 0;
+        if let LoginStep::TotpChallenge { ref mut ticket } = self.login_step {
+            ticket.clear();
+        }
     }
 
     /// Keeps `SavedMessages` ("Saved Notes") channels pinned at the top of `self.dms`

@@ -18,6 +18,7 @@ pub enum AppEvent {
     LoginSuccess { token: String, is_bot: bool },
     AccountLoginSuccess { api_url: String, token: String, is_bot: bool, add_to_existing: bool },
     ApiMfaRequired { ticket: String, allowed_methods: Vec<String> },
+    ApiMfaFailed(String),
     ApiLoginFailure(String),
     ApiMessageSent(Result<Message, String>),
     ApiMessagesFetched { channel_id: String, messages: Vec<Message> },
