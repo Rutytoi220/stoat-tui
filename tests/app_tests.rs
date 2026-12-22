@@ -1234,8 +1234,11 @@ fn test_config_custom_path_and_token_preservation() {
     assert!(after_clear.token.is_none());
 }
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn test_config_env_dir_override() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var("STOAT_TUI_CONFIG_DIR").ok();
     let custom_dir = std::env::temp_dir().join(format!("stoat-tui-env-test-{}", std::process::id()));
     std::env::set_var("STOAT_TUI_CONFIG_DIR", &custom_dir);
@@ -2281,8 +2284,8 @@ async fn test_multi_account_migration_and_unified_dm_list() {
 
     assert_eq!(short_instance_label("https://api.stoat.chat"), None);
     assert_eq!(
-        short_instance_label("https://alpha-node.tail1234.ts.net/api"),
-        Some("alpha-node".to_string())
+        short_instance_label("https://mybox.tail1234.ts.net/api"),
+        Some("mybox".to_string())
     );
 
     // Legacy single-account config migrates into accounts[0]
@@ -2301,16 +2304,16 @@ async fn test_multi_account_migration_and_unified_dm_list() {
 
     // Add second self-hosted account (keep existing)
     app.handle_event(AppEvent::AccountLoginSuccess {
-        api_url: "https://alpha-node.tail1234.ts.net".to_string(),
-        token: "tok_alpha".to_string(),
+        api_url: "https://selfhosted.example.com".to_string(),
+        token: "tok_selfhosted".to_string(),
         is_bot: false,
         add_to_existing: true,
     })
     .await;
     assert_eq!(app.state.config.accounts.len(), 2);
     assert_eq!(app.state.config.accounts[0].api_url, "https://api.stoat.chat");
-    assert_eq!(app.state.config.accounts[1].id, "alpha-node");
-    assert_eq!(app.state.config.accounts[1].label, "alpha-node");
+    assert_eq!(app.state.config.accounts[1].id, "selfhosted");
+    assert_eq!(app.state.config.accounts[1].label, "selfhosted");
 
     // Ready from primary account
     app.handle_event(AppEvent::AccountScoped {
@@ -2349,9 +2352,9 @@ async fn test_multi_account_migration_and_unified_dm_list() {
     })
     .await;
 
-    // Ready from self-hosted alpha-node merges cleanly without wiping primary
+    // Ready from self-hosted selfhosted merges cleanly without wiping primary
     app.handle_event(AppEvent::AccountScoped {
-        account_id: "alpha-node".to_string(),
+        account_id: "selfhosted".to_string(),
         event: Box::new(AppEvent::Gateway(GatewayEvent::MessageReceived(
             ServerMessage::Ready {
                 users: vec![
@@ -2397,7 +2400,7 @@ async fn test_multi_account_migration_and_unified_dm_list() {
     })
     .await;
     app.handle_event(AppEvent::AccountScoped {
-        account_id: "alpha-node".to_string(),
+        account_id: "selfhosted".to_string(),
         event: Box::new(AppEvent::ApiCurrentUser(User {
             id: "u_me_a".to_string(),
             username: "me_alpha".to_string(),
@@ -2409,7 +2412,7 @@ async fn test_multi_account_migration_and_unified_dm_list() {
     assert_eq!(app.state.servers.len(), 2);
     assert_eq!(app.state.dms.len(), 2);
     assert_eq!(app.state.account_for_channel("dm_roman"), "primary");
-    assert_eq!(app.state.account_for_channel("dm_coucou"), "alpha-node");
+    assert_eq!(app.state.account_for_channel("dm_coucou"), "selfhosted");
 
     app.state.active_rail = ActiveRail::DirectMessages;
     app.state.active_server_id = None;
@@ -2420,7 +2423,7 @@ async fn test_multi_account_migration_and_unified_dm_list() {
     let txt: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
     assert!(txt.contains("@ Roman"), "Missing primary DM in unified list: {}", txt);
     assert!(
-        txt.contains("@ coucou (alpha-node)"),
+        txt.contains("@ coucou (selfhosted)"),
         "Missing tagged secondary DM in unified list: {}",
         txt
     );
@@ -2663,8 +2666,8 @@ async fn test_normalize_and_probe_api_url_auto_detects_api_subpath() {
 
     // 1. Verify scheme normalization for public domains vs local LAN IPs
     assert_eq!(
-        DeltaClient::normalize_url_str("alpha-node.example.ts.net/"),
-        "https://alpha-node.example.ts.net"
+        DeltaClient::normalize_url_str("selfhosted.example.com/"),
+        "https://selfhosted.example.com"
     );
     assert_eq!(
         DeltaClient::normalize_url_str("192.168.1.42:8000/"),
@@ -2703,7 +2706,7 @@ async fn test_normalize_and_probe_api_url_auto_detects_api_subpath() {
                 "Expected GET /api/, got:\n{}",
                 req
             );
-            let body = r#"{"revolt":"0.6.5","features":{"autumn":{"enabled":true,"url":"https://alpha-node.example.ts.net/autumn"}},"ws":"wss://alpha-node.example.ts.net/ws"}"#;
+            let body = r#"{"revolt":"0.6.5","features":{"autumn":{"enabled":true,"url":"https://selfhosted.example.com/autumn"}},"ws":"wss://selfhosted.example.com/ws"}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -3073,9 +3076,9 @@ async fn test_secondary_account_call_no_duplicate_local_participant() {
     })
     .await;
 
-    // Secondary alpha-node account: rutytoi (id_selfhosted)
+    // Secondary selfhosted account: rutytoi (id_selfhosted)
     app.handle_event(AppEvent::AccountScoped {
-        account_id: "alpha-node".to_string(),
+        account_id: "selfhosted".to_string(),
         event: Box::new(AppEvent::ApiCurrentUser(User {
             id: "id_selfhosted".to_string(),
             username: "rutytoi".to_string(),
@@ -3084,8 +3087,8 @@ async fn test_secondary_account_call_no_duplicate_local_participant() {
     })
     .await;
 
-    // Channel owned by alpha-node
-    app.state.channel_accounts.insert("ch_alpha".to_string(), "alpha-node".to_string());
+    // Channel owned by selfhosted
+    app.state.channel_accounts.insert("ch_alpha".to_string(), "selfhosted".to_string());
     app.state.channels.insert(
         "ch_alpha".to_string(),
         Channel {
@@ -3096,11 +3099,11 @@ async fn test_secondary_account_call_no_duplicate_local_participant() {
     );
     app.state.active_channel_id = Some("ch_alpha".to_string());
 
-    // Join call on alpha-node channel
+    // Join call on selfhosted channel
     app.toggle_call().await;
     {
         let call = app.state.active_call.as_ref().expect("Call should be initialized");
-        assert_eq!(call.account_id, "alpha-node");
+        assert_eq!(call.account_id, "selfhosted");
         assert_eq!(call.local_user_id, "id_selfhosted");
         assert_eq!(call.participants.len(), 1);
         assert_eq!(call.participants[0].user_id, "id_selfhosted");
@@ -3136,12 +3139,12 @@ async fn test_secondary_account_call_no_duplicate_local_participant() {
         .unwrap_or(&txt);
     assert!(
         stage_slice.contains("rutytoi"),
-        "Missing alpha-node local user 'rutytoi' in CallStage: {}",
+        "Missing selfhosted local user 'rutytoi' in CallStage: {}",
         stage_slice
     );
     assert!(
         !stage_slice.contains("Rutytoi"),
-        "Primary user 'Rutytoi' must not appear in alpha-node CallStage: {}",
+        "Primary user 'Rutytoi' must not appear in selfhosted CallStage: {}",
         stage_slice
     );
 }
@@ -3156,19 +3159,19 @@ async fn test_secondary_account_custom_avatar_uses_instance_autumn_url() {
 
     // 1. Relative "/autumn" resolves against self-hosted api_url origin
     assert_eq!(
-        DeltaClient::resolve_autumn_url("https://alpha-node.example.ts.net/api", Some("/autumn")),
-        "https://alpha-node.example.ts.net/autumn"
+        DeltaClient::resolve_autumn_url("https://selfhosted.example.com/api", Some("/autumn")),
+        "https://selfhosted.example.com/autumn"
     );
     assert_eq!(
-        DeltaClient::resolve_autumn_url("https://alpha-node.example.ts.net/api", None),
-        "https://alpha-node.example.ts.net/autumn"
+        DeltaClient::resolve_autumn_url("https://selfhosted.example.com/api", None),
+        "https://selfhosted.example.com/autumn"
     );
     assert_eq!(
         DeltaClient::resolve_autumn_url("https://api.stoat.chat", None),
         "https://cdn.stoatusercontent.com"
     );
 
-    // 2. request_user_avatar_with_key_in_account uses alpha-node's autumn URL + avatar._id
+    // 2. request_user_avatar_with_key_in_account uses selfhosted's autumn URL + avatar._id
     let (cfg, _guard) = isolated_config(Some("tok_primary"));
     let mut state = AppState::new(cfg);
     let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
@@ -3178,12 +3181,12 @@ async fn test_secondary_account_custom_avatar_uses_instance_autumn_url() {
 
     state.autumn_url = "https://cdn.stoatusercontent.com".to_string();
     state.account_api_urls.insert(
-        "alpha-node".to_string(),
-        "https://alpha-node.example.ts.net/api".to_string(),
+        "selfhosted".to_string(),
+        "https://selfhosted.example.com/api".to_string(),
     );
     state.account_autumn_urls.insert(
-        "alpha-node".to_string(),
-        "https://alpha-node.example.ts.net/autumn".to_string(),
+        "selfhosted".to_string(),
+        "https://selfhosted.example.com/autumn".to_string(),
     );
 
     let alpha_user = User {
@@ -3199,17 +3202,17 @@ async fn test_secondary_account_custom_avatar_uses_instance_autumn_url() {
     };
     state.users.insert(alpha_user.id.clone(), alpha_user.clone());
 
-    let key = state.avatar_cache_key("alpha-node", &alpha_user.id, "avatar");
-    assert_eq!(key, "avatar:alpha-node:01ALPHA_USER:01AVATAR_CUSTOM");
+    let key = state.avatar_cache_key("selfhosted", &alpha_user.id, "avatar");
+    assert_eq!(key, "avatar:selfhosted:01ALPHA_USER:01AVATAR_CUSTOM");
 
-    state.request_user_avatar_with_key_in_account("alpha-node", &alpha_user.id, &key);
+    state.request_user_avatar_with_key_in_account("selfhosted", &alpha_user.id, &key);
     let (fetched_key, fetched_url) = img_rx
         .try_recv()
-        .expect("Should enqueue custom avatar fetch for alpha-node user");
+        .expect("Should enqueue custom avatar fetch for selfhosted user");
     assert_eq!(fetched_key, key);
     assert_eq!(
         fetched_url,
-        "https://alpha-node.example.ts.net/autumn/avatars/01AVATAR_CUSTOM?max_side=128"
+        "https://selfhosted.example.com/autumn/avatars/01AVATAR_CUSTOM?max_side=128"
     );
     assert!(
         !fetched_url.contains("stoatusercontent.com") && !fetched_url.contains("default_avatar"),
@@ -3223,20 +3226,20 @@ async fn test_secondary_account_custom_avatar_uses_instance_autumn_url() {
     let picker2 = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
     let mut app = stoat_tui::app::App::new(cfg2, tx, picker2);
     app.state.account_api_urls.insert(
-        "alpha-node".to_string(),
-        "https://alpha-node.example.ts.net/api".to_string(),
+        "selfhosted".to_string(),
+        "https://selfhosted.example.com/api".to_string(),
     );
     app.handle_event(AppEvent::AccountScoped {
-        account_id: "alpha-node".to_string(),
+        account_id: "selfhosted".to_string(),
         event: Box::new(AppEvent::AutumnUrlResolved(DeltaClient::resolve_autumn_url(
-            "https://alpha-node.example.ts.net/api",
+            "https://selfhosted.example.com/api",
             Some("/autumn"),
         ))),
     })
     .await;
     assert_eq!(
-        app.state.autumn_url_for_account("alpha-node"),
-        "https://alpha-node.example.ts.net/autumn"
+        app.state.autumn_url_for_account("selfhosted"),
+        "https://selfhosted.example.com/autumn"
     );
 }
 
@@ -3376,7 +3379,7 @@ async fn test_settings_modal_profile_editor_render_and_user_profile_updated() {
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
     let (mut cfg, _guard) = isolated_config(Some("tok_prof_ui"));
     let alpha_id = cfg.upsert_account(
-        "https://alpha-node.example.ts.net/api".to_string(),
+        "https://selfhosted.example.com/api".to_string(),
         "tok_alpha".to_string(),
         false,
         false,
@@ -3385,7 +3388,7 @@ async fn test_settings_modal_profile_editor_render_and_user_profile_updated() {
     let mut app = stoat_tui::app::App::new(cfg, tx, picker);
     app.state.focus = Focus::Chat;
 
-    // Seed alpha-node user and stale cached default avatar
+    // Seed selfhosted user and stale cached default avatar
     app.handle_event(AppEvent::AccountScoped {
         account_id: alpha_id.clone(),
         event: Box::new(AppEvent::ApiCurrentUser(User {
@@ -4205,7 +4208,7 @@ async fn test_saved_notes_per_account_fetch_pin_and_render() {
     assert!(saved.is_saved_messages());
     server_handle.await.unwrap();
 
-    // 2. Two accounts: primary (stoat.chat) and alpha-node, plus a regular DM
+    // 2. Two accounts: primary (stoat.chat) and selfhosted, plus a regular DM
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
     let (cfg, _guard) = isolated_config(Some("tok_saved_app"));
     let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
@@ -4215,7 +4218,7 @@ async fn test_saved_notes_per_account_fetch_pin_and_render() {
     app.state.active_server_id = None;
     app.state
         .account_labels
-        .insert("alpha-node".to_string(), Some("alpha-node".to_string()));
+        .insert("selfhosted".to_string(), Some("selfhosted".to_string()));
 
     app.handle_event(AppEvent::AccountScoped {
         account_id: "primary".to_string(),
@@ -4235,7 +4238,7 @@ async fn test_saved_notes_per_account_fetch_pin_and_render() {
     .await;
 
     app.handle_event(AppEvent::AccountScoped {
-        account_id: "alpha-node".to_string(),
+        account_id: "selfhosted".to_string(),
         event: Box::new(AppEvent::SavedNotesFetched(Channel {
             id: "saved_alpha".to_string(),
             channel_type: "SavedMessages".to_string(),
@@ -4251,7 +4254,7 @@ async fn test_saved_notes_per_account_fetch_pin_and_render() {
     assert!(app.state.dms[1].is_saved_messages());
     assert_eq!(app.state.dms[2].id, "dm_other");
 
-    // 3. Render sidebar & header with alpha-node Saved Notes active
+    // 3. Render sidebar & header with selfhosted Saved Notes active
     app.state.active_channel_id = Some("saved_alpha".to_string());
     let backend = TestBackend::new(130, 32);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -4266,7 +4269,7 @@ async fn test_saved_notes_per_account_fetch_pin_and_render() {
         .map(|c| c.symbol())
         .collect();
     assert!(buf_text.contains("Saved Notes"), "Missing Saved Notes label");
-    assert!(buf_text.contains("(alpha-node)"), "Missing alpha-node tag on Saved Notes");
+    assert!(buf_text.contains("(selfhosted)"), "Missing selfhosted tag on Saved Notes");
 }
 
 #[tokio::test]
@@ -4568,10 +4571,10 @@ async fn test_milestone1_multi_account_config_isolation_filtering_and_disconnect
         transparent_bg = true
 
         [[accounts]]
-        id = "alpha-node"
-        label = "alpha-node"
-        api_url = "https://alpha-node.example.ts.net/api"
-        ws_url = "wss://alpha-node.example.ts.net/ws"
+        id = "selfhosted"
+        label = "selfhosted"
+        api_url = "https://selfhosted.example.com/api"
+        ws_url = "wss://selfhosted.example.com/ws"
         token = "tok_alpha"
 
         [[accounts]]
@@ -4580,10 +4583,15 @@ async fn test_milestone1_multi_account_config_isolation_filtering_and_disconnect
         api_url = "https://api.stoat.chat"
         token = "tok_primary"
     "#;
-    let multi_cfg: Config = toml::from_str(multi_toml).expect("Multi-account TOML should parse");
+    let mut multi_cfg: Config = toml::from_str(multi_toml).expect("Multi-account TOML should parse");
+    let (_guard, tmp_path) = {
+        let (tmp, g) = isolated_config(None);
+        (g, tmp.custom_path.unwrap())
+    };
+    multi_cfg.custom_path = Some(tmp_path);
     let resolved = multi_cfg.resolved_accounts();
     assert_eq!(resolved.len(), 2);
-    assert_eq!(resolved[0].id, "alpha-node");
+    assert_eq!(resolved[0].id, "selfhosted");
     assert_eq!(resolved[1].id, "primary");
     assert_ne!(resolved[0].accent_color, resolved[1].accent_color);
 
@@ -4596,14 +4604,14 @@ async fn test_milestone1_multi_account_config_isolation_filtering_and_disconnect
     app.state.active_channel_id = Some("other_chan".into());
 
     assert_eq!(app.account_handles.len(), 2);
-    assert!(app.account_handles.contains_key(&AccountId("alpha-node".into())));
+    assert!(app.account_handles.contains_key(&AccountId("selfhosted".into())));
     assert!(app.account_handles.contains_key(&AccountId("primary".into())));
 
-    let scoped_alpha = ScopedId::new("alpha-node", "shared_chan");
+    let scoped_alpha = ScopedId::new("selfhosted", "shared_chan");
     let scoped_primary = ScopedId::new("primary", "shared_chan");
 
     app.handle_event(AppEvent::AccountScoped {
-        account_id: "alpha-node".into(),
+        account_id: "selfhosted".into(),
         event: Box::new(AppEvent::Gateway(GatewayEvent::MessageReceived(
             ServerMessage::Message(Message {
                 id: "m_a1".into(),
@@ -4641,13 +4649,13 @@ async fn test_milestone1_multi_account_config_isolation_filtering_and_disconnect
     assert_eq!(app.state.scoped_unread_count(&scoped_alpha), 1);
     assert_eq!(app.state.scoped_unread_count(&scoped_primary), 1);
     assert_ne!(
-        AppState::scoped_image_key("alpha-node", "avatar", "shared_user"),
+        AppState::scoped_image_key("selfhosted", "avatar", "shared_user"),
         AppState::scoped_image_key("primary", "avatar", "shared_user")
     );
 
     // 4. Alt+1 / Alt+2 / Alt+0 filter accounts outside Focus::Input, never while typing
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT))).await;
-    assert_eq!(app.state.active_account_filter, Some(AccountId("alpha-node".into())));
+    assert_eq!(app.state.active_account_filter, Some(AccountId("selfhosted".into())));
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT))).await;
     assert_eq!(app.state.active_account_filter, Some(AccountId("primary".into())));
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::ALT))).await;
@@ -4658,20 +4666,20 @@ async fn test_milestone1_multi_account_config_isolation_filtering_and_disconnect
     assert_eq!(app.state.active_account_filter, None);
     app.state.focus = Focus::Chat;
 
-    // 5. Disconnect on alpha-node leaves primary connected and untouched
+    // 5. Disconnect on selfhosted leaves primary connected and untouched
     app.handle_event(AppEvent::AccountScoped {
         account_id: "primary".into(),
         event: Box::new(AppEvent::Gateway(GatewayEvent::Authenticated)),
     })
     .await;
     app.handle_event(AppEvent::AccountScoped {
-        account_id: "alpha-node".into(),
+        account_id: "selfhosted".into(),
         event: Box::new(AppEvent::Gateway(GatewayEvent::Disconnected("network reset".into()))),
     })
     .await;
 
     assert!(matches!(
-        app.state.account_state(&AccountId("alpha-node".into())).unwrap().gateway_status,
+        app.state.account_state(&AccountId("selfhosted".into())).unwrap().gateway_status,
         GatewayStatus::Disconnected(_)
     ));
     assert!(matches!(
@@ -4811,10 +4819,10 @@ async fn test_milestone1_live_routing_cdn_keys_call_exclusivity_and_f2_accounts_
 
     let multi_toml = r#"
         [[accounts]]
-        id = "alpha-node"
-        label = "alpha-node"
-        api_url = "https://alpha-node.example.ts.net/api"
-        cdn_url = "https://alpha-node.example.ts.net/autumn"
+        id = "selfhosted"
+        label = "selfhosted"
+        api_url = "https://selfhosted.example.com/api"
+        cdn_url = "https://selfhosted.example.com/autumn"
         token = "tok_a"
 
         [[accounts]]
@@ -4824,7 +4832,12 @@ async fn test_milestone1_live_routing_cdn_keys_call_exclusivity_and_f2_accounts_
         cdn_url = "https://cdn.stoatusercontent.com"
         token = "tok_p"
     "#;
-    let cfg: Config = toml::from_str(multi_toml).unwrap();
+    let mut cfg: Config = toml::from_str(multi_toml).unwrap();
+    let (_guard, tmp_path) = {
+        let (tmp, g) = isolated_config(None);
+        (g, tmp.custom_path.unwrap())
+    };
+    cfg.custom_path = Some(tmp_path);
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
     let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
     let mut app = stoat_tui::app::App::new(cfg, tx, picker);
@@ -4833,33 +4846,33 @@ async fn test_milestone1_live_routing_cdn_keys_call_exclusivity_and_f2_accounts_
     let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
     let (tx_p, mut rx_p) = tokio::sync::mpsc::unbounded_channel();
     app.account_handles.insert(
-        AccountId("alpha-node".into()),
-        AccountHandle { account_id: AccountId("alpha-node".into()), cmd_tx: tx_a },
+        AccountId("selfhosted".into()),
+        AccountHandle { account_id: AccountId("selfhosted".into()), cmd_tx: tx_a },
     );
     app.account_handles.insert(
         AccountId("primary".into()),
         AccountHandle { account_id: AccountId("primary".into()), cmd_tx: tx_p },
     );
     assert!(app.dispatch_backend_command(
-        &AccountId("alpha-node".into()),
+        &AccountId("selfhosted".into()),
         BackendCommand::SendMessage { channel_id: "ch1".into(), content: "hi alpha".into() },
     ));
     assert!(matches!(rx_a.try_recv(), Ok(BackendCommand::SendMessage { ref content, .. }) if content == "hi alpha"));
     assert!(rx_p.try_recv().is_err());
 
     // 2. Per-account CDN URLs and ImageCache keys stay completely isolated
-    let url_a = app.state.attachment_image_url_in_account("alpha-node", "file123");
+    let url_a = app.state.attachment_image_url_in_account("selfhosted", "file123");
     let url_p = app.state.attachment_image_url_in_account("primary", "file123");
-    assert_eq!(url_a, "https://alpha-node.example.ts.net/autumn/attachments/file123?max_side=800");
+    assert_eq!(url_a, "https://selfhosted.example.com/autumn/attachments/file123?max_side=800");
     assert_eq!(url_p, "https://cdn.stoatusercontent.com/attachments/file123?max_side=800");
     assert_ne!(
-        AppState::scoped_image_key("alpha-node", "attachment", "file123"),
+        AppState::scoped_image_key("selfhosted", "attachment", "file123"),
         AppState::scoped_image_key("primary", "attachment", "file123")
     );
 
     // 3. Switching active_call from account A to account B cleanly tears down A without panicking
     let mut call_a = ActiveCallState::new("ch_a".into());
-    call_a.account_id = "alpha-node".into();
+    call_a.account_id = "selfhosted".into();
     app.state.active_call = Some(call_a);
     app.state.channel_accounts.insert("ch_b".into(), "primary".into());
     app.state.active_channel_id = Some("ch_b".into());
@@ -4870,13 +4883,13 @@ async fn test_milestone1_live_routing_cdn_keys_call_exclusivity_and_f2_accounts_
 
     // 4. F2 Account modal renders multiple configured accounts and connection states
     app.state.show_login_modal = true;
-    app.state.account_gateway_statuses.insert("alpha-node".into(), GatewayStatus::Connected { latency_ms: 14 });
+    app.state.account_gateway_statuses.insert("selfhosted".into(), GatewayStatus::Connected { latency_ms: 14 });
     app.state.account_gateway_statuses.insert("primary".into(), GatewayStatus::Disconnected("offline".into()));
     let mut term = Terminal::new(TestBackend::new(100, 34)).unwrap();
     term.draw(|f| ui::render(f, &mut app.state)).unwrap();
     let buf_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
     assert!(buf_text.contains("Configured Accounts:"), "Missing accounts header in F2 modal");
-    assert!(buf_text.contains("alpha-node") && buf_text.contains("Online (14ms)"), "Missing alpha-node status");
+    assert!(buf_text.contains("selfhosted") && buf_text.contains("Online (14ms)"), "Missing selfhosted status");
     assert!(buf_text.contains("stoat.chat") && buf_text.contains("Offline"), "Missing primary status");
 }
 
@@ -4901,7 +4914,7 @@ async fn test_milestone2_contacts_linking_endpoint_tabs_and_composer_target() {
         [[contact]]
         label = "Roman"
         accounts = [
-            { account = "alpha-node", user_id = "u_roman_a" },
+            { account = "selfhosted", user_id = "u_roman_a" },
             { account = "primary", user_id = "u_roman_p" },
             { account = "ghost-acc", user_id = "u_ghost" },
         ]
@@ -4915,9 +4928,9 @@ async fn test_milestone2_contacts_linking_endpoint_tabs_and_composer_target() {
         transparent_modals = false
 
         [[accounts]]
-        id = "alpha-node"
-        label = "alpha-node"
-        api_url = "https://alpha-node.example.ts.net/api"
+        id = "selfhosted"
+        label = "selfhosted"
+        api_url = "https://selfhosted.example.com/api"
         token = "tok_a"
 
         [[accounts]]
@@ -4926,7 +4939,12 @@ async fn test_milestone2_contacts_linking_endpoint_tabs_and_composer_target() {
         api_url = "https://api.stoat.chat"
         token = "tok_p"
     "#;
-    let cfg: Config = toml::from_str(multi_toml).unwrap();
+    let mut cfg: Config = toml::from_str(multi_toml).unwrap();
+    let (_guard, tmp_path) = {
+        let (tmp, g) = isolated_config(None);
+        (g, tmp.custom_path.unwrap())
+    };
+    cfg.custom_path = Some(tmp_path);
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
     let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
     let mut app = stoat_tui::app::App::new(cfg, tx, picker);
@@ -4936,7 +4954,7 @@ async fn test_milestone2_contacts_linking_endpoint_tabs_and_composer_target() {
     app.state.active_server_id = None;
     app.state.focus = Focus::Chat;
 
-    // Seed Saved Notes + two linked Roman DMs across alpha-node and primary
+    // Seed Saved Notes + two linked Roman DMs + a third DM positioned BELOW the collapsed row
     let saved = Channel {
         id: "ch_saved".into(),
         channel_type: "SavedMessages".into(),
@@ -4954,41 +4972,68 @@ async fn test_milestone2_contacts_linking_endpoint_tabs_and_composer_target() {
         recipients: Some(vec!["u_roman_p".into()]),
         ..Default::default()
     };
+    let dm_after = Channel {
+        id: "dm_after".into(),
+        channel_type: "DirectMessage".into(),
+        recipients: Some(vec!["u_after".into()]),
+        ..Default::default()
+    };
     app.state.users.insert("u_roman_a".into(), User { id: "u_roman_a".into(), username: "roman_a".into(), ..Default::default() });
     app.state.users.insert("u_roman_p".into(), User { id: "u_roman_p".into(), username: "roman_p".into(), ..Default::default() });
+    app.state.users.insert("u_after".into(), User { id: "u_after".into(), username: "zoe".into(), ..Default::default() });
     app.state.channel_accounts.insert("ch_saved".into(), "primary".into());
-    app.state.channel_accounts.insert("dm_roman_a".into(), "alpha-node".into());
+    app.state.channel_accounts.insert("dm_roman_a".into(), "selfhosted".into());
     app.state.channel_accounts.insert("dm_roman_p".into(), "primary".into());
+    app.state.channel_accounts.insert("dm_after".into(), "primary".into());
     app.state.channels.insert("ch_saved".into(), saved.clone());
     app.state.channels.insert("dm_roman_a".into(), dm_a.clone());
     app.state.channels.insert("dm_roman_p".into(), dm_p.clone());
-    app.state.dms = vec![saved, dm_a, dm_p];
+    app.state.channels.insert("dm_after".into(), dm_after.clone());
+    app.state.dms = vec![saved, dm_a, dm_p, dm_after];
     app.state.active_channel_id = Some("dm_roman_a".into());
 
     // Unknown account 'ghost-acc' is skipped safely; only 2 valid tabs exist
     let tabs = app.state.active_linked_contact_tabs();
     assert_eq!(tabs.len(), 2);
-    assert_eq!(tabs[0], ("alpha-node".into(), "dm_roman_a".into()));
+    assert_eq!(tabs[0], ("selfhosted".into(), "dm_roman_a".into()));
     assert_eq!(tabs[1], ("primary".into(), "dm_roman_p".into()));
 
-    // Render: Saved Notes above DM header, Roman [2] collapsed row, endpoint tabs, composer → alpha-node
+    // Render: Saved Notes above DM header, Roman [2] collapsed row, endpoint tabs, composer → selfhosted
     let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
     term.draw(|f| ui::render(f, &mut app.state)).unwrap();
     let buf_text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
     assert!(buf_text.contains("Roman [2]"), "Linked DM should collapse into Roman [2]");
-    assert!(buf_text.contains("[1: ● alpha-node]"), "Missing active alpha-node endpoint tab");
+    assert!(buf_text.contains("[1: ● selfhosted]"), "Missing active selfhosted endpoint tab");
     assert!(buf_text.contains("[2: ○ stoat.chat]"), "Missing inactive stoat.chat endpoint tab");
-    assert!(buf_text.contains("→ alpha-node"), "Composer must show active send target");
-    assert_eq!(app.state.rect_channel_items.len(), 2, "Sidebar should have Saved Notes + collapsed Roman [2]");
+    assert!(buf_text.contains("→ selfhosted"), "Composer must show active send target");
+    assert_eq!(app.state.rect_channel_items.len(), 3, "Sidebar should have Saved Notes + collapsed Roman [2] + dm_after");
 
-    // Alt+Right switches active endpoint tab from alpha-node to primary
+    // Clicking dm_after positioned BELOW the collapsed Roman [2] row selects dm_after accurately
+    let after_rect = app
+        .state
+        .rect_channel_items
+        .iter()
+        .find(|(id, _)| id == "dm_after")
+        .map(|(_, r)| *r)
+        .expect("dm_after rect must exist");
+    app.handle_event(AppEvent::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: after_rect.left() + 2,
+        row: after_rect.top(),
+        modifiers: KeyModifiers::NONE,
+    }))
+    .await;
+    assert_eq!(app.state.active_channel_id.as_deref(), Some("dm_after"));
+    app.state.active_channel_id = Some("dm_roman_a".into());
+
+    // Alt+Right switches active endpoint tab from selfhosted to primary
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT))).await;
     assert_eq!(app.state.active_channel_id.as_deref(), Some("dm_roman_p"));
     term.draw(|f| ui::render(f, &mut app.state)).unwrap();
     let buf_after: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
     assert!(buf_after.contains("→ stoat.chat"), "Composer target should switch to stoat.chat");
 
-    // Alt+Left switches back to alpha-node; does NOT fire while Focus::Input
+    // Alt+Left switches back to selfhosted; does NOT fire while Focus::Input
     app.state.focus = Focus::Input;
     app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT))).await;
     assert_eq!(app.state.active_channel_id.as_deref(), Some("dm_roman_p"));

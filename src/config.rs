@@ -21,7 +21,7 @@ pub const DEFAULT_ACCOUNT_ACCENTS: [&str; 6] = [
     "#9B59B6", // Purple
 ];
 
-/// Strongly typed account identifier (e.g. `"primary"`, `"alpha-node"`).
+/// Strongly typed account identifier (e.g. `"primary"`, `"selfhosted"`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AccountId(pub String);
 
@@ -160,7 +160,7 @@ pub fn instance_host(api_url: &str) -> String {
 
 /// Derives a concise display host label from an instance API URL.
 /// Primary Stoat/Revolt hosts return `None`; self-hosted instances return `Some("short-name")`
-/// (e.g. `https://alpha-node.tail1234.ts.net/api` -> `Some("alpha-node")`).
+/// (e.g. `https://chat.tail1234.ts.net/api` -> `Some("chat")`).
 pub fn short_instance_label(api_url: &str) -> Option<String> {
     let host = instance_host(api_url);
     if host.is_empty()
