@@ -5404,6 +5404,16 @@ impl App {
 
         if target == SettingsEditTarget::FilePicker {
             let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                if let Err(err) = crate::picker::parse_file_picker_command(
+                    &trimmed,
+                    std::path::Path::new("/tmp/chooser"),
+                ) {
+                    self.state.settings_editing_field = None;
+                    self.state.settings_profile_status = Some(format!("⚠ {}", err));
+                    return;
+                }
+            }
             self.state.config.file_picker = if trimmed.is_empty() {
                 None
             } else {

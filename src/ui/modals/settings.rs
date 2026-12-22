@@ -231,16 +231,23 @@ impl<'a> Widget for SettingsModal<'a> {
             ),
             (
                 if borderless { "Picker".into() } else { "External File Picker".into() },
-                inline_val(
-                    SettingsEditTarget::FilePicker,
+                if editing == Some(SettingsEditTarget::FilePicker) {
+                    format!("[ {}_ ]", self.state.settings_input_buffer)
+                } else {
                     self.state
                         .config
                         .file_picker
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
                         .map(|s| s.chars().take(28).collect::<String>())
-                        .unwrap_or_else(|| "(built-in)".to_string()),
-                ),
+                        .unwrap_or_else(|| {
+                            if borderless {
+                                "(built-in)".to_string()
+                            } else {
+                                "(built-in • e.g. yazi --chooser-file {chooser})".to_string()
+                            }
+                        })
+                },
                 Color::Cyan,
             ),
         ]);

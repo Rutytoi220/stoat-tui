@@ -66,7 +66,7 @@ pub fn parse_file_picker_command(template: &str, chooser_path: &Path) -> Result<
                 }
                 c if c.is_whitespace() => {
                     if in_token {
-                        args.push(cur.replace("{chooser}", &chooser_str));
+                        args.push(cur.clone());
                         cur.clear();
                         in_token = false;
                     }
@@ -83,12 +83,44 @@ pub fn parse_file_picker_command(template: &str, chooser_path: &Path) -> Result<
         return Err("Unterminated quote in file picker command".to_string());
     }
     if in_token {
-        args.push(cur.replace("{chooser}", &chooser_str));
+        args.push(cur);
     }
     if args.is_empty() {
         return Err("File picker command has no executable".to_string());
     }
-    Ok(args)
+
+    let has_chooser = args.iter().any(|a| a.contains("{chooser}"));
+    if has_chooser {
+        for arg in &mut args {
+            if arg.contains("{chooser}") {
+                *arg = arg.replace("{chooser}", &chooser_str);
+            }
+        }
+        return Ok(args);
+    }
+
+    // Auto-append standard chooser flag for bare known TUI pickers
+    if args.len() == 1 {
+        let bin = Path::new(&args[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(args[0].as_str())
+            .to_ascii_lowercase();
+        let flag = match bin.as_str() {
+            "yazi" => Some("--chooser-file"),
+            "lf" => Some("-selection-path"),
+            "ranger" => Some("--choosefiles"),
+            "nnn" => Some("-p"),
+            _ => None,
+        };
+        if let Some(f) = flag {
+            args.push(f.to_string());
+            args.push(chooser_str.into_owned());
+            return Ok(args);
+        }
+    }
+
+    Err("file_picker must include {chooser} (e.g. yazi --chooser-file {chooser})".to_string())
 }
 
 /// Creates a unique temp file with `0600` permissions on Unix.

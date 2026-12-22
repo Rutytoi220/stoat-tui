@@ -5969,6 +5969,33 @@ fn test_file_picker_command_parsing_chooser_output_and_clipboard_mime() {
     assert!(parse_file_picker_command("   ", chooser).is_err());
     assert!(parse_file_picker_command("yazi \"unterminated", chooser).is_err());
 
+    // Bare known TUI pickers auto-expand with their standard chooser flag
+    assert_eq!(
+        parse_file_picker_command("yazi", chooser).unwrap(),
+        vec!["yazi", "--chooser-file", "/tmp/my chooser dir/stoat-chooser.txt"]
+    );
+    assert_eq!(
+        parse_file_picker_command("/usr/bin/yazi", chooser).unwrap(),
+        vec!["/usr/bin/yazi", "--chooser-file", "/tmp/my chooser dir/stoat-chooser.txt"]
+    );
+    assert_eq!(
+        parse_file_picker_command("lf", chooser).unwrap(),
+        vec!["lf", "-selection-path", "/tmp/my chooser dir/stoat-chooser.txt"]
+    );
+    assert_eq!(
+        parse_file_picker_command("ranger", chooser).unwrap(),
+        vec!["ranger", "--choosefiles", "/tmp/my chooser dir/stoat-chooser.txt"]
+    );
+    assert_eq!(
+        parse_file_picker_command("nnn", chooser).unwrap(),
+        vec!["nnn", "-p", "/tmp/my chooser dir/stoat-chooser.txt"]
+    );
+
+    // Custom commands missing {chooser} fail with a clear error
+    let missing_err = parse_file_picker_command("my-picker --foo", chooser).unwrap_err();
+    assert!(missing_err.contains("{chooser}"), "unexpected error: {}", missing_err);
+    assert!(parse_file_picker_command("yazi --cwd-file /tmp/x", chooser).is_err());
+
     // Empty chooser output = silent cancel
     assert!(parse_chooser_output("   \n\n  ").is_empty());
 
