@@ -223,11 +223,13 @@ impl App {
                             }
                             Err(e) => {
                                 log_error!("Failed to decode image from {} ({} bytes): {}", url, bytes.len(), e);
+                                let _ = event_tx_img.send(AppEvent::ImageFetchFailed { key }).await;
                             }
                         }
                     }
                     Err(e) => {
                         log_error!("Failed to fetch asset #{} (key={} url={}): {}", logged_fetches, key, url, e);
+                        let _ = event_tx_img.send(AppEvent::ImageFetchFailed { key }).await;
                     }
                 }
             }
@@ -341,10 +343,13 @@ impl App {
             },
         );
         self.state.account_api_urls.insert(account_id.clone(), api_url.clone());
-        self.state.account_autumn_urls.insert(
-            account_id.clone(),
-            DeltaClient::resolve_autumn_url(&api_url, None),
-        );
+        self.state
+            .account_autumn_urls
+            .entry(account_id.clone())
+            .or_insert_with(|| DeltaClient::resolve_autumn_url(&api_url, None));
+        if let Some(ref mut cache) = self.state.image_cache {
+            cache.clear_pending_for_account(&account_id);
+        }
         self.state
             .account_labels
             .insert(account_id.clone(), crate::config::short_instance_label(&api_url));
@@ -720,7 +725,9 @@ impl App {
                 }
                 self.state.login_totp_input.clear();
                 self.state.login_error = Some(err.clone());
-                self.state.set_status(format!("2FA failed: {}", err));
+                if !self.state.show_login_modal {
+                    self.state.set_status(format!("2FA failed: {}", err));
+                }
             }
             AppEvent::ApiLoginFailure(err) => {
                 self.state.login_loading = false;
@@ -1168,6 +1175,11 @@ impl App {
                     cache.insert(key, dynamic_image);
                 }
             }
+            AppEvent::ImageFetchFailed { key } => {
+                if let Some(ref mut cache) = self.state.image_cache {
+                    cache.clear_pending(&key);
+                }
+            }
             AppEvent::AttachmentUploaded { id, filename } => {
                 self.state.set_status(format!("📎 Attached {}", filename));
                 self.state.pending_attachments.push(crate::state::PendingAttachment { id, filename });
@@ -1331,6 +1343,9 @@ impl App {
                     self.state.account_autumn_urls.insert(account_id.to_string(), trimmed.clone());
                     if account_id == self.state.active_account_id {
                         self.state.autumn_url = trimmed;
+                    }
+                    if let Some(ref mut cache) = self.state.image_cache {
+                        cache.clear_pending_for_account(account_id);
                     }
                 }
             }
@@ -1989,9 +2004,9 @@ impl App {
                                         Some("Please enter your 6-digit TOTP code".to_string());
                                     return;
                                 }
-                                if clean.len() < 6 {
+                                if clean.len() != 6 || !clean.chars().all(|c| c.is_ascii_digit()) {
                                     self.state.login_error =
-                                        Some("TOTP code must be at least 6 digits".to_string());
+                                        Some("TOTP code must be exactly 6 digits".to_string());
                                     return;
                                 }
                                 MfaResponsePayload::Totp { totp_code: clean }
@@ -2048,7 +2063,17 @@ impl App {
                                     return;
                                 }
                                 match client.login_email(&email_ram, &password_ram).await {
-                                    Ok(LoginResponse::MFA { ticket: fresh, .. }) => fresh,
+                                    Ok(LoginResponse::MFA { ticket: fresh, .. }) => {
+                                        if fresh.trim().is_empty() {
+                                            let _ = tx
+                                                .send(AppEvent::ApiLoginFailure(
+                                                    "Server returned an empty MFA ticket".to_string(),
+                                                ))
+                                                .await;
+                                            return;
+                                        }
+                                        fresh
+                                    }
                                     Ok(LoginResponse::Success { token, .. }) => {
                                         let _ = tx
                                             .send(AppEvent::AccountLoginSuccess {
@@ -3468,6 +3493,9 @@ impl App {
 
                     // Retain items belonging to OTHER connected accounts; replace only this account's entries
                     self.state.purge_account_items(account_id);
+                    if let Some(ref mut cache) = self.state.image_cache {
+                        cache.clear_pending_for_account(account_id);
+                    }
 
                     for u in users {
                         self.state.user_accounts.insert(u.id.clone(), account_id.to_string());

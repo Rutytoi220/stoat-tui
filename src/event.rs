@@ -49,6 +49,7 @@ pub enum AppEvent {
     },
     CallActiveSpeakers { channel_id: String, speaker_ids: Vec<String> },
     ImageLoaded { key: String, dynamic_image: image::DynamicImage },
+    ImageFetchFailed { key: String },
     AttachmentUploaded { id: String, filename: String },
     AttachmentUploadFailed(String),
     AutumnUrlResolved(String),

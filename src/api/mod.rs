@@ -223,6 +223,7 @@ impl DeltaClient {
             "UserNotFound" => "UserNotFound: Account not found",
             "FailedValidation" => "FailedValidation: Invalid email or password format",
             "InvalidSession" => "InvalidSession: Invalid or expired session",
+            "InvalidToken" => "Invalid or expired 2FA code — check system clock & retry",
             "CompromisedPassword" => "CompromisedPassword: Compromised password, please reset password",
             "Blocked" => "Blocked: Account access blocked",
             "LockedOut" => "LockedOut: Account temporarily locked out",

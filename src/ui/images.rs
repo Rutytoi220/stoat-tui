@@ -142,4 +142,20 @@ impl ImageCache {
         self.protocols.retain(|k, _| !k.contains(needle));
         self.lru_order.retain(|k| !k.contains(needle));
     }
+
+    pub fn clear_pending(&mut self, key: &str) {
+        self.pending_fetches.remove(key);
+    }
+
+    pub fn clear_pending_for_account(&mut self, account_id: &str) {
+        if account_id.is_empty() {
+            return;
+        }
+        let needle = format!(":{}:", account_id);
+        self.pending_fetches.retain(|k| {
+            let mut parts = k.split(':');
+            let _prefix = parts.next();
+            parts.next() != Some(account_id) && !k.contains(&needle)
+        });
+    }
 }

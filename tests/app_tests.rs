@@ -5809,3 +5809,135 @@ async fn test_session_expired_ignored_when_connected_and_cleared_on_authenticate
     assert!(app.state.status_message.is_none(), "Authenticated must clear Session expired status");
     assert!(app.state.login_error.is_none(), "Authenticated must clear Session expired login error");
 }
+
+#[tokio::test]
+async fn test_primary_autumn_url_recovery_clears_only_account_pending_and_requeues() {
+    use stoat_tui::api::models::{FileObject, User};
+    use stoat_tui::event::AppEvent;
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let (cfg, _guard) = isolated_config(None);
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+
+    let (img_tx, mut img_rx) = tokio::sync::mpsc::unbounded_channel();
+    app.state.image_fetch_tx = Some(img_tx);
+
+    app.state.account_autumn_urls.insert(
+        "selfhosted".to_string(),
+        "https://chat.example.com/autumn".to_string(),
+    );
+
+    let primary_user = User {
+        id: "u_ruty".to_string(),
+        username: "Rutytoi".to_string(),
+        avatar: Some(FileObject {
+            id: "av_custom_1".to_string(),
+            tag: Some("avatars".to_string()),
+            filename: Some("pfp.png".to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    app.state.users.insert(primary_user.id.clone(), primary_user.clone());
+    app.state.user_accounts.insert(primary_user.id.clone(), "primary".to_string());
+
+    // Simulate a pending fetch on BOTH primary and selfhosted
+    let primary_key = app.state.avatar_cache_key("primary", "u_ruty", "avatar");
+    let other_key = "avatar:selfhosted:u_other:av_other".to_string();
+    app.state.request_user_avatar_with_key_in_account("primary", "u_ruty", &primary_key);
+    if let Some(ref mut cache) = app.state.image_cache {
+        cache.mark_pending(other_key.clone());
+    }
+    // Drain initial pre-resolution request
+    let _ = img_rx.try_recv();
+
+    // ImageFetchFailed clears only the failed key
+    app.handle_event(AppEvent::ImageFetchFailed { key: primary_key.clone() }).await;
+    assert!(!app.state.image_cache.as_ref().unwrap().is_pending(&primary_key));
+    assert!(app.state.image_cache.as_ref().unwrap().is_pending(&other_key));
+
+    // Re-mark primary pending, then resolve primary Autumn URL -> clears ONLY primary pending
+    app.state.image_cache.as_mut().unwrap().mark_pending(primary_key.clone());
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "primary".to_string(),
+        event: Box::new(AppEvent::AutumnUrlResolved("https://cdn.stoatusercontent.com".to_string())),
+    })
+    .await;
+    assert_eq!(
+        app.state.autumn_url_for_account("primary"),
+        "https://cdn.stoatusercontent.com"
+    );
+    assert_eq!(
+        app.state.autumn_url_for_account("selfhosted"),
+        "https://chat.example.com/autumn"
+    );
+    assert!(!app.state.image_cache.as_ref().unwrap().is_pending(&primary_key));
+    assert!(app.state.image_cache.as_ref().unwrap().is_pending(&other_key));
+
+    // Re-enqueue fetches from the resolved CDN URL
+    app.state.request_user_avatar_with_key_in_account("primary", "u_ruty", &primary_key);
+    let (got_key, got_url) = img_rx.try_recv().expect("expected re-enqueued avatar fetch");
+    assert_eq!(got_key, primary_key);
+    assert_eq!(got_url, "https://cdn.stoatusercontent.com/avatars/av_custom_1?max_side=128");
+}
+
+#[tokio::test]
+async fn test_mfa_modal_deduplicates_title_error_and_validates_6_digits() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::MfaMethod;
+    use stoat_tui::event::AppEvent;
+    use stoat_tui::state::LoginStep;
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let (cfg, _guard) = isolated_config(None);
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+
+    app.state.show_login_modal = true;
+    app.state.login_step = LoginStep::TotpChallenge {
+        ticket: "ticket_unspent_1".to_string(),
+    };
+    app.state.login_mfa_methods = vec![MfaMethod::Totp, MfaMethod::Recovery];
+    app.state.login_mfa_selected = 0;
+
+    // 4-digit TOTP must fail inline with zero HTTP calls and leave ticket unspent
+    app.state.login_totp_input = "1234".to_string();
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))).await;
+    assert!(!app.state.login_loading);
+    assert_eq!(
+        app.state.login_error.as_deref(),
+        Some("TOTP code must be exactly 6 digits")
+    );
+    match &app.state.login_step {
+        LoginStep::TotpChallenge { ticket } => assert_eq!(ticket, "ticket_unspent_1"),
+        _ => panic!("expected TotpChallenge to stay open with unspent ticket"),
+    }
+
+    // ApiMfaFailed while modal is open must NOT mirror into footer status bar
+    app.state.status_message = None;
+    app.handle_event(AppEvent::ApiMfaFailed("Invalid or expired 2FA code".to_string())).await;
+    assert!(app.state.status_message.is_none());
+
+    // Render 2FA modal and assert title + error each appear ONCE
+    let backend = TestBackend::new(90, 26);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut app.state)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let rendered: String = (0..26)
+        .map(|y| (0..90).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        rendered.matches("Two-Factor Authentication").count(),
+        1,
+        "2FA title must appear only once in modal frame"
+    );
+    assert_eq!(
+        rendered.matches("Invalid or expired 2FA code").count(),
+        1,
+        "2FA error must appear only once inside modal"
+    );
+}

@@ -191,16 +191,9 @@ impl<'a> Widget for LoginModal<'a> {
 
         if is_totp {
             // 2FA / MFA Challenge Screen (Totp / Recovery / Password)
+            // Title is rendered in the rounded border frame only (no duplicate inner heading).
             let method = self.state.active_mfa_method();
-            crate::ui::write_str(
-                buf,
-                inner,
-                start_x,
-                cur_y,
-                "Two-Factor Authentication",
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-            );
-            cur_y += 2;
+            cur_y += 1;
 
             // Method selector tabs when server allows multiple methods
             if !self.state.login_mfa_methods.is_empty() {
@@ -242,7 +235,7 @@ impl<'a> Widget for LoginModal<'a> {
                 prompt_msg,
                 Style::default().fg(theme.muted),
             );
-            cur_y += 2;
+            cur_y += 1;
 
             let box_w = 32.min(inner.width.saturating_sub(4));
             let has_error = self.state.login_error.is_some();
@@ -744,7 +737,8 @@ impl<'a> Widget for LoginModal<'a> {
             }
         }
 
-        // Error message if any
+        // Error message if any (2FA view renders its error inline above)
+        if !is_totp {
         if let Some(ref err) = self.state.login_error {
             cur_y += 2;
             let err_label = if err.contains("<html") || err.contains("<!DOCTYPE") || err.contains("<HTML") {
@@ -788,6 +782,7 @@ impl<'a> Widget for LoginModal<'a> {
                     cur_y += 1;
                 }
             }
+        }
         }
 
         // In multi-account mode, list configured accounts with accent color dot & connection status
