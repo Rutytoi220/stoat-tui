@@ -46,6 +46,7 @@ pub struct App {
     pub account_clients: Arc<StdMutex<HashMap<String, DeltaClient>>>,
     pub pending_call_cleanups: Vec<tokio::task::JoinHandle<()>>,
     pub last_video_preview_encode: Option<std::time::Instant>,
+    pub vim_cmd: Option<String>,
 }
 
 impl App {
@@ -245,6 +246,7 @@ impl App {
             account_clients,
             pending_call_cleanups: Vec::new(),
             last_video_preview_encode: None,
+            vim_cmd: None,
         }
     }
 
@@ -2438,6 +2440,43 @@ impl App {
         if self.state.call_fullscreen && key.code == KeyCode::Esc {
             self.state.call_fullscreen = false;
             return;
+        }
+
+        // Vim-style `:q` / `:wq` command buffer in normal mode
+        if self.state.focus != Focus::Input {
+            if let Some(mut cmd) = self.vim_cmd.take() {
+                match key.code {
+                    KeyCode::Enter => {
+                        if matches!(cmd.as_str(), "q" | "q!" | "wq" | "wq!" | "x" | "quit" | "exit") {
+                            self.state.should_quit = true;
+                        }
+                    }
+                    KeyCode::Esc => {}
+                    KeyCode::Backspace => {
+                        if cmd.pop().is_some() {
+                            self.vim_cmd = Some(cmd);
+                        }
+                    }
+                    KeyCode::Char(c)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        cmd.push(c);
+                        self.vim_cmd = Some(cmd);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if key.code == KeyCode::Char(':')
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+            {
+                self.vim_cmd = Some(String::new());
+                return;
+            }
+        } else {
+            self.vim_cmd = None;
         }
 
         // Open Settings Modal on Shift + S ('S') when not typing in Input
