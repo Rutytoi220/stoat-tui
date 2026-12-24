@@ -6467,3 +6467,172 @@ fn test_reaction_pills_resolve_bare_ulid_custom_emojis_account_scoped() {
     assert!(chat_txt2.contains("[ :other_cat: 1 ]"), "expected selfhosted emoji name: {:?}", chat_txt2);
     assert!(!chat_txt2.contains("[ :catboy: 1 ]"));
 }
+
+#[test]
+fn test_discussion4_mentions_narrow_wrapping_and_reaction_wrapping() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Channel, Member, MemberId, Message, Server, User};
+    use stoat_tui::state::{resolve_user_mentions_in_text, ActiveRail, AppState};
+
+    const ALICE_ID: &str = "01H000000000000000000A11CE";
+    const UNKNOWN_UID: &str = "01H00000000000000000000099";
+
+    let mut cfg = Config::default();
+    cfg.transparent_bg = true;
+    let mut state = AppState::new(cfg);
+    state.show_login_modal = false;
+    state.show_member_rail = false;
+
+    state.servers.push(Server {
+        id: "srv_d4".to_string(),
+        name: "D4".to_string(),
+        channels: vec!["ch_d4".to_string()],
+        ..Default::default()
+    });
+    state.channels.insert(
+        "ch_d4".to_string(),
+        Channel {
+            id: "ch_d4".to_string(),
+            channel_type: "TextChannel".to_string(),
+            name: Some("general".to_string()),
+            server: Some("srv_d4".to_string()),
+            ..Default::default()
+        },
+    );
+    state.users.insert(
+        ALICE_ID.to_string(),
+        User {
+            id: ALICE_ID.to_string(),
+            username: "alice".to_string(),
+            display_name: Some("Alice".to_string()),
+            ..Default::default()
+        },
+    );
+    state.members.insert(
+        "srv_d4".to_string(),
+        vec![Member {
+            id: MemberId {
+                server: "srv_d4".to_string(),
+                user: ALICE_ID.to_string(),
+            },
+            nickname: Some("AliNick".to_string()),
+            roles: Some(Vec::new()),
+            joined_at: None,
+            avatar: None,
+        }],
+    );
+
+    // 1. Nickname resolution + code span & non-ULID safety
+    let (res, missing) = resolve_user_mentions_in_text(
+        &format!("hi <@{}> and `<@{}>` and <@not-a-ulid> plus <@{}>", ALICE_ID, ALICE_ID, UNKNOWN_UID),
+        &state.users,
+        state.members.get("srv_d4").map(|v| v.as_slice()),
+    );
+    assert!(res.contains("hi @AliNick"), "expected server nickname: {:?}", res);
+    assert!(res.contains(&format!("`<@{}>`", ALICE_ID)), "inline code must not be rewritten: {:?}", res);
+    assert!(res.contains("<@not-a-ulid>"), "non-ULID must remain untouched: {:?}", res);
+    assert_eq!(missing, vec![UNKNOWN_UID.to_string()]);
+
+    // 2. Narrow window wrapping of prose, long URL, and 7 reaction pills
+    let mut reactions = std::collections::HashMap::new();
+    for i in 0..7 {
+        reactions.insert(format!("😀{}", i), vec!["u1".to_string()]);
+    }
+    state.messages.insert(
+        "ch_d4".to_string(),
+        vec![
+            Message {
+                id: "01TESTMSG00000000000000100".to_string(),
+                channel: "ch_d4".to_string(),
+                author: ALICE_ID.to_string(),
+                content: Some(format!("ping <@{}> https://example.com/very/long/unbroken/path/for/narrow/wrapping", ALICE_ID)),
+                reactions: Some(reactions),
+                ..Default::default()
+            },
+            Message {
+                id: "01TESTMSG00000000000000101".to_string(),
+                channel: "ch_d4".to_string(),
+                author: ALICE_ID.to_string(),
+                content: Some("reply check".to_string()),
+                replies: Some(vec!["01TESTMSG00000000000000100".to_string()]),
+                ..Default::default()
+            },
+        ],
+    );
+    state.active_rail = ActiveRail::Server("srv_d4".to_string());
+    state.active_server_id = Some("srv_d4".to_string());
+    state.active_channel_id = Some("ch_d4".to_string());
+
+    // 62-col terminal with sidebars yields ~36-40 col inner chat pane
+    let backend = TestBackend::new(62, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+
+    let chat_txt: String = (state.rect_chat.top()..state.rect_chat.bottom())
+        .map(|y| (state.rect_chat.left()..state.rect_chat.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(chat_txt.contains("@AliNick"), "body mention should resolve to @AliNick: {:?}", chat_txt);
+    assert!(chat_txt.contains("wrapping"), "long URL/prose should wrap instead of clipping right edge: {:?}", chat_txt);
+    let pill_rows = chat_txt.lines().filter(|l| l.contains("[ 😀")).count();
+    assert!(pill_rows >= 2, "7 reaction pills should wrap onto >=2 lines in narrow chat: {:?}", chat_txt);
+}
+
+#[tokio::test]
+async fn test_discussion4_emoji_pipeline_account_scoping_429_and_burst_queue() {
+    use stoat_tui::event::AppEvent;
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let (cfg, _guard) = isolated_config(None);
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+
+    let (em_tx, mut em_rx) = tokio::sync::mpsc::unbounded_channel();
+    app.state.emoji_fetch_tx = Some(em_tx);
+
+    let eid = "01M6SAQ1532412JQ9HD0V0VRD9".to_string();
+
+    // 1. Permanent 404 on primary must NOT suppress selfhosted
+    app.handle_event(AppEvent::EmojiFetchFailed {
+        account_id: "primary".to_string(),
+        emoji_id: eid.clone(),
+        permanent: true,
+        retry_after_ms: None,
+    })
+    .await;
+    app.state.enqueue_emoji_fetch("primary", &eid);
+    assert!(em_rx.try_recv().is_err(), "permanent 404 on primary should stay suppressed");
+    app.state.enqueue_emoji_fetch("selfhosted", &eid);
+    assert_eq!(em_rx.try_recv().unwrap(), ("selfhosted".to_string(), eid.clone()));
+
+    // 2. Transient/429 failure sets cooldown instead of poisoning emoji_missing
+    let eid_429 = "01H42900000000000000000001".to_string();
+    app.handle_event(AppEvent::EmojiFetchFailed {
+        account_id: "primary".to_string(),
+        emoji_id: eid_429.clone(),
+        permanent: false,
+        retry_after_ms: Some(2_000),
+    })
+    .await;
+    assert!(
+        !app.state.emoji_missing.contains(&("primary".to_string(), eid_429.clone())),
+        "429/transient failure must NOT permanently poison emoji_missing"
+    );
+    assert!(
+        app.state.emoji_retry_after.contains_key(&("primary".to_string(), eid_429.clone())),
+        "429/transient failure should set retry cooldown"
+    );
+
+    // 3. Burst of 8 uncached emojis all enqueue cleanly without dropping
+    for i in 0..8 {
+        let id = format!("01HBURST00000000000000000{}", i);
+        app.state.enqueue_emoji_fetch("primary", &id);
+    }
+    let mut queued = 0;
+    while em_rx.try_recv().is_ok() {
+        queued += 1;
+    }
+    assert_eq!(queued, 8, "all 8 burst emoji fetches should queue cleanly");
+}

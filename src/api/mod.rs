@@ -8,6 +8,13 @@ use reqwest::Client;
 use serde::Deserialize;
 use std::time::Duration;
 
+#[derive(Debug, Clone)]
+pub enum EmojiFetchError {
+    NotFound,
+    RateLimited { retry_after_ms: u64 },
+    Transient(String),
+}
+
 #[derive(Clone)]
 pub struct DeltaClient {
     client: Client,
@@ -1237,6 +1244,19 @@ impl DeltaClient {
     }
 
     pub async fn fetch_emoji(&self, emoji_id: &str) -> Result<crate::api::models::Emoji> {
+        self.fetch_emoji_typed(emoji_id).await.map_err(|e| match e {
+            EmojiFetchError::NotFound => anyhow!("Fetch custom emoji error (404 Not Found): {}", emoji_id),
+            EmojiFetchError::RateLimited { retry_after_ms } => {
+                anyhow!("Fetch custom emoji rate limited (429, retry_after={}ms)", retry_after_ms)
+            }
+            EmojiFetchError::Transient(msg) => anyhow!("{}", msg),
+        })
+    }
+
+    pub async fn fetch_emoji_typed(
+        &self,
+        emoji_id: &str,
+    ) -> std::result::Result<crate::api::models::Emoji, EmojiFetchError> {
         let url = format!("{}/custom/emoji/{}", self.api_url.trim_end_matches('/'), emoji_id);
         log_debug!("GET {} (fetching custom emoji)", url);
         let resp = self
@@ -1245,18 +1265,39 @@ impl DeltaClient {
             .headers(self.headers())
             .send()
             .await
-            .with_context(|| format!("Failed to fetch custom emoji at {}", url))?;
+            .map_err(|e| EmojiFetchError::Transient(format!("Failed to fetch custom emoji at {}: {}", url, e)))?;
 
         let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(EmojiFetchError::NotFound);
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let hdr_wait = resp
+                .headers()
+                .get("retry-after")
+                .or_else(|| resp.headers().get("x-ratelimit-reset-after"))
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .map(|secs| (secs * 1000.0).round() as u64);
+            let body = resp.text().await.unwrap_or_default();
+            let json_wait = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("retry_after").and_then(|r| r.as_u64()));
+            let retry_after_ms = json_wait.or(hdr_wait).unwrap_or(1000).clamp(250, 10_000);
+            return Err(EmojiFetchError::RateLimited { retry_after_ms });
+        }
         if !status.is_success() {
             let err_text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("Fetch custom emoji error ({}): {}", status, err_text));
+            return Err(EmojiFetchError::Transient(format!(
+                "Fetch custom emoji error ({}): {}",
+                status, err_text
+            )));
         }
 
         let emoji: crate::api::models::Emoji = resp
             .json()
             .await
-            .context("Failed to parse custom emoji JSON")?;
+            .map_err(|e| EmojiFetchError::Transient(format!("Failed to parse custom emoji JSON: {}", e)))?;
         Ok(emoji)
     }
 

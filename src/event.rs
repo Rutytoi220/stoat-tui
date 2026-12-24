@@ -66,7 +66,12 @@ pub enum AppEvent {
     ServerMembersFetched { server_id: String, members: Vec<Member>, users: Vec<User> },
     ServerEmojisFetched { server_id: String, emojis: Vec<crate::api::models::Emoji> },
     EmojiFetched(crate::api::models::Emoji),
-    EmojiFetchFailed(String),
+    EmojiFetchFailed {
+        account_id: String,
+        emoji_id: String,
+        permanent: bool,
+        retry_after_ms: Option<u64>,
+    },
     UserProfileFetched { user_id: String, profile: UserProfile },
     UserProfileUpdated { account_id: String, user: User },
     ProfileEditFailed(String),

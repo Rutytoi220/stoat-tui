@@ -35,6 +35,133 @@ pub fn format_reply_preview_snippet(
     (snippet, missing)
 }
 
+/// Unicode-width-aware word wrapper that preserves per-character `Style` and
+/// hard-breaks overly long unbroken tokens (URLs, raw ULIDs) so lines never
+/// overflow `max_width` or clip into the right-hand `│` divider.
+pub fn wrap_styled_line(
+    line: &Line<'static>,
+    max_width: usize,
+    cont_indent: &str,
+) -> Vec<Line<'static>> {
+    use unicode_width::UnicodeWidthChar;
+
+    if max_width == 0 {
+        return vec![line.clone()];
+    }
+
+    let total_w: usize = line
+        .spans
+        .iter()
+        .flat_map(|s| s.content.chars())
+        .map(|c| c.width().unwrap_or(0))
+        .sum();
+    if total_w <= max_width {
+        return vec![line.clone()];
+    }
+
+    // Flatten spans into (char, Style) pairs
+    let mut cells: Vec<(char, Style)> = Vec::new();
+    for sp in &line.spans {
+        for ch in sp.content.chars() {
+            cells.push((ch, sp.style));
+        }
+    }
+
+    let indent_chars: Vec<(char, Style)> = cont_indent
+        .chars()
+        .map(|c| (c, Style::default()))
+        .collect();
+    let indent_w: usize = cont_indent
+        .chars()
+        .map(|c| c.width().unwrap_or(0))
+        .sum();
+    let usable_indent = indent_w < max_width.saturating_sub(4);
+
+    let push_cells_as_line = |out: &mut Vec<Line<'static>>, row: &[(char, Style)]| {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for &(ch, style) in row {
+            if let Some(last) = spans.last_mut() {
+                if last.style == style {
+                    last.content.to_mut().push(ch);
+                    continue;
+                }
+            }
+            spans.push(Span::styled(ch.to_string(), style));
+        }
+        out.push(Line::from(spans));
+    };
+
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut cur: Vec<(char, Style)> = Vec::new();
+    let mut cur_w: usize = 0;
+    let mut i = 0;
+
+    while i < cells.len() {
+        // Measure next run (either whitespace or non-whitespace word)
+        let is_ws = cells[i].0.is_whitespace();
+        let mut j = i;
+        while j < cells.len() && cells[j].0.is_whitespace() == is_ws {
+            j += 1;
+        }
+        let run = &cells[i..j];
+        let run_w: usize = run.iter().map(|(c, _)| c.width().unwrap_or(0)).sum();
+
+        if cur_w + run_w <= max_width {
+            cur.extend_from_slice(run);
+            cur_w += run_w;
+        } else if is_ws {
+            // Break cleanly at whitespace without carrying leading spaces onto the next line
+            push_cells_as_line(&mut out, &cur);
+            cur.clear();
+            cur_w = 0;
+            if usable_indent {
+                cur.extend_from_slice(&indent_chars);
+                cur_w = indent_w;
+            }
+        } else {
+            // Word doesn't fit on current line
+            let has_non_indent_content = if out.is_empty() {
+                !cur.is_empty() && cur.iter().any(|(c, _)| !c.is_whitespace())
+            } else {
+                cur_w > indent_w
+            };
+            if has_non_indent_content {
+                push_cells_as_line(&mut out, &cur);
+                cur.clear();
+                cur_w = 0;
+                if usable_indent {
+                    cur.extend_from_slice(&indent_chars);
+                    cur_w = indent_w;
+                }
+            }
+            // If word still exceeds line width, hard-break character by character
+            for &(ch, st) in run {
+                let cw = ch.width().unwrap_or(0);
+                if cur_w + cw > max_width && cur_w > (if usable_indent && !out.is_empty() { indent_w } else { 0 }) {
+                    push_cells_as_line(&mut out, &cur);
+                    cur.clear();
+                    cur_w = 0;
+                    if usable_indent {
+                        cur.extend_from_slice(&indent_chars);
+                        cur_w = indent_w;
+                    }
+                }
+                cur.push((ch, st));
+                cur_w += cw;
+            }
+        }
+        i = j;
+    }
+
+    if !cur.is_empty() {
+        push_cells_as_line(&mut out, &cur);
+    }
+    if out.is_empty() {
+        out.push(Line::from(String::new()));
+    }
+    out
+}
+
 pub struct ChatFeed<'a> {
     state: &'a mut AppState,
 }
@@ -299,21 +426,19 @@ impl<'a> Widget for ChatFeed<'a> {
                                     "(empty message)".to_string()
                                 }
                             } else {
+                                let (with_mentions, _missing_uids) =
+                                    self.state.resolve_user_mentions_for_channel(
+                                        &msg_acc,
+                                        &msg.channel,
+                                        raw_reply,
+                                    );
                                 let (sn, missing_eids) = format_reply_preview_snippet(
-                                    raw_reply,
+                                    &with_mentions,
                                     self.state.emoji_cache_for_account(&msg_acc),
                                     preview_budget,
                                 );
-                                if !missing_eids.is_empty() {
-                                    if let Some(ref tx) = self.state.emoji_fetch_tx {
-                                        if let Ok(mut pending) = self.state.pending_emoji_fetches.lock() {
-                                            for eid in missing_eids {
-                                                if !self.state.emoji_missing.contains(&eid) && pending.insert(eid.clone()) {
-                                                    let _ = tx.send((msg_acc.clone(), eid));
-                                                }
-                                            }
-                                        }
-                                    }
+                                for eid in missing_eids {
+                                    self.state.enqueue_emoji_fetch(&msg_acc, &eid);
                                 }
                                 sn
                             };
@@ -374,32 +499,28 @@ impl<'a> Widget for ChatFeed<'a> {
                 });
             }
 
-            // 2. Content lines (with custom :ULID: -> :name: emoji resolution)
+            // 2. Content lines (resolve <@ULID> user mentions & :ULID: custom emojis, then wrap to inner width)
             let content = msg.content.as_deref().unwrap_or("");
             if !content.trim().is_empty() {
+                let (with_mentions, _missing_uids) =
+                    self.state.resolve_user_mentions_for_channel(&msg_acc, &msg.channel, content);
                 let (resolved_content, uncached_emojis) =
-                    self.state.resolve_custom_emojis_for_account(&msg_acc, content);
-                if !uncached_emojis.is_empty() {
-                    if let Some(ref tx) = self.state.emoji_fetch_tx {
-                        if let Ok(mut pending) = self.state.pending_emoji_fetches.lock() {
-                            for eid in uncached_emojis {
-                                if !self.state.emoji_missing.contains(&eid) && pending.insert(eid.clone()) {
-                                    let _ = tx.send((msg_acc.clone(), eid));
-                                }
-                            }
-                        }
-                    }
+                    self.state.resolve_custom_emojis_for_account(&msg_acc, &with_mentions);
+                for eid in uncached_emojis {
+                    self.state.enqueue_emoji_fetch(&msg_acc, &eid);
                 }
                 let content_lines = parser.parse_message(&resolved_content);
+                let indent = if is_compact { " " } else { "    " };
                 for mut cl in content_lines {
-                    if is_compact {
-                        let mut prefixed = vec![Span::styled(" ", Style::default())];
-                        prefixed.append(&mut cl.spans);
-                        rendered_items.push(ChatRenderItem::Line(Line::from(prefixed)));
-                    } else {
-                        let mut indented = vec![Span::styled("    ", Style::default())];
-                        indented.append(&mut cl.spans);
-                        rendered_items.push(ChatRenderItem::Line(Line::from(indented)));
+                    let mut prefixed = vec![Span::styled(indent, Style::default())];
+                    prefixed.append(&mut cl.spans);
+                    let wrapped = wrap_styled_line(
+                        &Line::from(prefixed),
+                        max_line_w as usize,
+                        indent,
+                    );
+                    for wl in wrapped {
+                        rendered_items.push(ChatRenderItem::Line(wl));
                     }
                 }
             }
@@ -508,37 +629,60 @@ impl<'a> Widget for ChatFeed<'a> {
                 }
             }
 
-            // 5. Reactions (resolve bare ULID custom emojis via account-scoped cache)
+            // 5. Reactions (resolve bare ULID custom emojis via account-scoped cache & wrap pills cleanly)
             if let Some(ref reactions) = msg.reactions {
                 if !reactions.is_empty() {
+                    use unicode_width::UnicodeWidthStr;
+
                     let emoji_map = self.state.emoji_cache_for_account(&msg_acc);
-                    let mut rx_spans = vec![Span::styled("    ", Style::default())];
+                    let rx_indent = if is_compact { " " } else { "    " };
+                    let rx_indent_w = UnicodeWidthStr::width(rx_indent);
+                    let max_rx_w = (max_line_w as usize).max(rx_indent_w + 1);
+                    let mut rx_spans = vec![Span::styled(rx_indent, Style::default())];
+                    let mut cur_rx_w = rx_indent_w;
+
                     for (emoji, uids) in reactions {
                         let disp = if crate::state::is_ulid(emoji) {
                             if let Some(name) = emoji_map.get(emoji) {
                                 format!(":{}:", name)
                             } else {
-                                if let Some(ref tx) = self.state.emoji_fetch_tx {
-                                    if let Ok(mut pending) = self.state.pending_emoji_fetches.lock() {
-                                        if !self.state.emoji_missing.contains(emoji)
-                                            && pending.insert(emoji.clone())
-                                        {
-                                            let _ = tx.send((msg_acc.clone(), emoji.clone()));
-                                        }
-                                    }
-                                }
+                                self.state.enqueue_emoji_fetch(&msg_acc, emoji);
                                 emoji.clone()
                             }
                         } else {
                             emoji.clone()
                         };
                         let rx_str = format!(" [ {} {} ] ", disp, uids.len());
-                        rx_spans.push(Span::styled(
-                            rx_str,
-                            Style::default().fg(Color::White).bg(Color::Rgb(40, 40, 50)),
-                        ));
+                        let pill_w = UnicodeWidthStr::width(rx_str.as_str());
+                        if cur_rx_w > rx_indent_w && cur_rx_w + pill_w > max_rx_w {
+                            rendered_items.push(ChatRenderItem::Line(Line::from(rx_spans)));
+                            rx_spans = vec![Span::styled(rx_indent, Style::default())];
+                            cur_rx_w = rx_indent_w;
+                        }
+                        if rx_indent_w + pill_w > max_rx_w {
+                            let pill_line = Line::from(vec![
+                                Span::styled(rx_indent, Style::default()),
+                                Span::styled(
+                                    rx_str,
+                                    Style::default().fg(Color::White).bg(Color::Rgb(40, 40, 50)),
+                                ),
+                            ]);
+                            for wl in wrap_styled_line(&pill_line, max_rx_w, rx_indent) {
+                                rendered_items.push(ChatRenderItem::Line(wl));
+                            }
+                            rx_spans = vec![Span::styled(rx_indent, Style::default())];
+                            cur_rx_w = rx_indent_w;
+                        } else {
+                            rx_spans.push(Span::styled(
+                                rx_str,
+                                Style::default().fg(Color::White).bg(Color::Rgb(40, 40, 50)),
+                            ));
+                            cur_rx_w += pill_w;
+                        }
                     }
-                    rendered_items.push(ChatRenderItem::Line(Line::from(rx_spans)));
+                    if rx_spans.len() > 1 {
+                        rendered_items.push(ChatRenderItem::Line(Line::from(rx_spans)));
+                    }
                 }
             }
 

@@ -302,8 +302,9 @@ pub struct AppState {
     // Custom emoji resolution cache (emoji_id -> name) + negative cache
     pub emoji_cache: HashMap<String, String>,
     pub account_emoji_caches: HashMap<String, HashMap<String, String>>,
-    pub emoji_missing: HashSet<String>,
-    pub pending_emoji_fetches: Arc<Mutex<HashSet<String>>>,
+    pub emoji_missing: HashSet<(String, String)>,
+    pub emoji_retry_after: HashMap<(String, String), std::time::Instant>,
+    pub pending_emoji_fetches: Arc<Mutex<HashSet<(String, String)>>>,
     pub emoji_fetch_tx: Option<mpsc::UnboundedSender<(String, String)>>,
     pub fetched_member_servers: HashSet<String>,
     pub fetched_emoji_servers: HashSet<String>,
@@ -510,6 +511,7 @@ impl AppState {
             emoji_cache: HashMap::new(),
             account_emoji_caches: HashMap::new(),
             emoji_missing: HashSet::new(),
+            emoji_retry_after: HashMap::new(),
             pending_emoji_fetches: Arc::new(Mutex::new(HashSet::new())),
             emoji_fetch_tx: None,
             fetched_member_servers: HashSet::new(),
@@ -1027,7 +1029,9 @@ impl AppState {
     /// `channel.recipients` against the owning account's `current_user.id`
     /// (never another account's ID and never blindly selecting self).
     pub fn insert_emoji_in_account(&mut self, account_id: &str, id: String, name: String) {
-        self.emoji_missing.remove(&id);
+        let key = (account_id.to_string(), id.clone());
+        self.emoji_missing.remove(&key);
+        self.emoji_retry_after.remove(&key);
         self.emoji_cache.insert(id.clone(), name.clone());
         self.account_emoji_caches
             .entry(account_id.to_string())
@@ -1036,11 +1040,59 @@ impl AppState {
     }
 
     pub fn remove_emoji_in_account(&mut self, account_id: &str, id: &str) {
-        self.emoji_missing.remove(id);
+        let key = (account_id.to_string(), id.to_string());
+        self.emoji_missing.remove(&key);
+        self.emoji_retry_after.remove(&key);
         self.emoji_cache.remove(id);
         if let Some(map) = self.account_emoji_caches.get_mut(account_id) {
             map.remove(id);
         }
+    }
+
+    /// Safely queues an uncached custom emoji fetch scoped to `(account_id, emoji_id)`,
+    /// skipping permanent 404 misses, active cooldowns, and in-flight requests.
+    /// Removes from `pending_emoji_fetches` immediately if channel send fails.
+    pub fn enqueue_emoji_fetch(&self, account_id: &str, emoji_id: &str) {
+        let key = (account_id.to_string(), emoji_id.to_string());
+        if self.emoji_missing.contains(&key) {
+            return;
+        }
+        if let Some(until) = self.emoji_retry_after.get(&key) {
+            if std::time::Instant::now() < *until {
+                return;
+            }
+        }
+        if let Some(ref tx) = self.emoji_fetch_tx {
+            if let Ok(mut pending) = self.pending_emoji_fetches.lock() {
+                if pending.insert(key.clone()) && tx.send((account_id.to_string(), emoji_id.to_string())).is_err() {
+                    pending.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Resolves `<@ULID>` user mention tokens in `text` using the channel's owning account
+    /// (preferring server member nickname when present, falling back to cached user display/username).
+    pub fn resolve_user_mentions_for_channel(
+        &self,
+        account_id: &str,
+        channel_id: &str,
+        text: &str,
+    ) -> (String, Vec<String>) {
+        let server_members = self
+            .channels
+            .get(channel_id)
+            .and_then(|c| c.server.as_deref())
+            .and_then(|sid| self.members.get(sid))
+            .map(|v| v.as_slice());
+        let (resolved, missing) =
+            resolve_user_mentions_in_text(text, &self.users, server_members);
+        if !missing.is_empty() {
+            for uid in &missing {
+                let _ = self.resolve_user_in_account(account_id, uid);
+            }
+        }
+        (resolved, missing)
     }
 
     /// Returns the emoji cache scoped to `account_id` when populated,
@@ -2027,6 +2079,74 @@ pub fn resolve_custom_emojis_in_text(
                     out.push_str(&text[i..i + 28]);
                 }
                 i += 28;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, missing)
+}
+
+/// Replaces `<@ULID>` user mention tokens with `@{nickname_or_username}` outside
+/// inline code (`` `...` ``) and fenced code blocks (```` ```...``` ````).
+/// Non-ULID `<@...>` strings and uncached ULIDs are left untouched.
+/// Returns `(resolved_text, uncached_user_ulids)`.
+pub fn resolve_user_mentions_in_text(
+    text: &str,
+    users: &HashMap<String, User>,
+    members: Option<&[Member]>,
+) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(text.len());
+    let mut missing = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_fenced = false;
+    let mut in_inline = false;
+
+    while i < bytes.len() {
+        if !in_inline && text[i..].starts_with("```") {
+            in_fenced = !in_fenced;
+            out.push_str("```");
+            i += 3;
+            continue;
+        }
+        if !in_fenced && bytes[i] == b'`' {
+            in_inline = !in_inline;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        // Check <@ULID> (2 + 26 + 1 = 29 bytes)
+        if !in_fenced
+            && !in_inline
+            && bytes[i] == b'<'
+            && i + 28 < bytes.len()
+            && bytes[i + 1] == b'@'
+            && bytes[i + 28] == b'>'
+        {
+            let candidate = &text[i + 2..i + 28];
+            if is_ulid(candidate) {
+                let nick = members.and_then(|list| {
+                    list.iter()
+                        .find(|m| m.id.user == candidate)
+                        .and_then(|m| m.nickname.as_deref())
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                });
+                let resolved_name = nick.or_else(|| users.get(candidate).map(|u| u.name()));
+                if let Some(name) = resolved_name {
+                    out.push('@');
+                    out.push_str(name);
+                } else {
+                    if !missing.iter().any(|m: &String| m == candidate) {
+                        missing.push(candidate.to_string());
+                    }
+                    out.push_str(&text[i..i + 29]);
+                }
+                i += 29;
                 continue;
             }
         }

@@ -152,19 +152,69 @@ impl App {
                     Some(c) => c,
                     None => api_client_emoji.lock().await.clone(),
                 };
-                match client.fetch_emoji(&emoji_id).await {
-                    Ok(emoji) => {
-                        let _ = event_tx_emoji
-                            .send(AppEvent::EmojiFetched(emoji))
-                            .await;
-                    }
-                    Err(e) => {
-                        log_debug!("Custom emoji fetch failed for {} ({}): {}", emoji_id, account_id, e);
-                        let _ = event_tx_emoji
-                            .send(AppEvent::EmojiFetchFailed(emoji_id))
-                            .await;
+                let mut attempt = 0u8;
+                loop {
+                    match client.fetch_emoji_typed(&emoji_id).await {
+                        Ok(emoji) => {
+                            let _ = event_tx_emoji
+                                .send(AppEvent::AccountScoped {
+                                    account_id: account_id.clone(),
+                                    event: Box::new(AppEvent::EmojiFetched(emoji)),
+                                })
+                                .await;
+                            break;
+                        }
+                        Err(crate::api::EmojiFetchError::NotFound) => {
+                            let _ = event_tx_emoji
+                                .send(AppEvent::EmojiFetchFailed {
+                                    account_id: account_id.clone(),
+                                    emoji_id: emoji_id.clone(),
+                                    permanent: true,
+                                    retry_after_ms: None,
+                                })
+                                .await;
+                            break;
+                        }
+                        Err(crate::api::EmojiFetchError::RateLimited { retry_after_ms }) => {
+                            if attempt == 0 {
+                                attempt += 1;
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    retry_after_ms.clamp(250, 5000),
+                                ))
+                                .await;
+                                continue;
+                            }
+                            let _ = event_tx_emoji
+                                .send(AppEvent::EmojiFetchFailed {
+                                    account_id: account_id.clone(),
+                                    emoji_id: emoji_id.clone(),
+                                    permanent: false,
+                                    retry_after_ms: Some(retry_after_ms),
+                                })
+                                .await;
+                            break;
+                        }
+                        Err(crate::api::EmojiFetchError::Transient(e)) => {
+                            log_debug!(
+                                "Custom emoji transient fetch error for {} ({}): {}",
+                                emoji_id,
+                                account_id,
+                                e
+                            );
+                            let _ = event_tx_emoji
+                                .send(AppEvent::EmojiFetchFailed {
+                                    account_id: account_id.clone(),
+                                    emoji_id: emoji_id.clone(),
+                                    permanent: false,
+                                    retry_after_ms: Some(15_000),
+                                })
+                                .await;
+                            break;
+                        }
                     }
                 }
+                // Light pacing so bursts of 7+ uncached reactions do not trip HTTP 429
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
         });
 
@@ -1439,20 +1489,35 @@ impl App {
                 self.state.fetched_emoji_servers.insert(server_id);
             }
             AppEvent::EmojiFetched(e) => {
+                let key = (account_id.to_string(), e.id.clone());
                 if let Ok(mut pending) = self.state.pending_emoji_fetches.lock() {
-                    pending.remove(&e.id);
+                    pending.remove(&key);
                 }
                 if !e.name.trim().is_empty() {
                     self.state.insert_emoji_in_account(account_id, e.id, e.name);
                 } else {
-                    self.state.emoji_missing.insert(e.id);
+                    self.state.emoji_missing.insert(key);
                 }
             }
-            AppEvent::EmojiFetchFailed(emoji_id) => {
+            AppEvent::EmojiFetchFailed {
+                account_id: fail_acc,
+                emoji_id,
+                permanent,
+                retry_after_ms,
+            } => {
+                let key = (fail_acc, emoji_id);
                 if let Ok(mut pending) = self.state.pending_emoji_fetches.lock() {
-                    pending.remove(&emoji_id);
+                    pending.remove(&key);
                 }
-                self.state.emoji_missing.insert(emoji_id);
+                if permanent {
+                    self.state.emoji_missing.insert(key);
+                } else {
+                    let wait = retry_after_ms.unwrap_or(15_000).clamp(1_000, 120_000);
+                    self.state.emoji_retry_after.insert(
+                        key,
+                        std::time::Instant::now() + std::time::Duration::from_millis(wait),
+                    );
+                }
             }
             AppEvent::UserProfileFetched { user_id, profile } => {
                 self.state.user_profiles.insert(user_id, profile);
