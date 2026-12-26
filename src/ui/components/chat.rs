@@ -350,6 +350,19 @@ impl<'a> Widget for ChatFeed<'a> {
         let mut prev_author: Option<String> = None;
         let mut prev_ts_ms: Option<u64> = None;
 
+        let active_ch_opt = self.state.active_channel().cloned();
+        let active_acc_for_ch = self.state.account_for_active_channel().to_string();
+        let cur_uid_for_ch = self
+            .state
+            .current_user_for_account(&active_acc_for_ch)
+            .map(|u| u.id.clone());
+        let last_self_msg_id = cur_uid_for_ch.as_ref().and_then(|uid| {
+            msgs.iter()
+                .rev()
+                .find(|m| &m.author == uid)
+                .map(|m| m.id.clone())
+        });
+
         for msg in msgs {
             let has_content = msg.content.as_ref().map(|c| !c.trim().is_empty()).unwrap_or(false);
             let has_attachments = msg.attachments.as_ref().map(|a| !a.is_empty()).unwrap_or(false);
@@ -682,6 +695,23 @@ impl<'a> Widget for ChatFeed<'a> {
                     }
                     if rx_spans.len() > 1 {
                         rendered_items.push(ChatRenderItem::Line(Line::from(rx_spans)));
+                    }
+                }
+            }
+
+            // 6. Subtle "Viewed (probably)" indicator on the latest self-sent DM message
+            if last_self_msg_id.as_deref() == Some(msg.id.as_str()) {
+                if let Some(ref ch) = active_ch_opt {
+                    if self.state.is_dm_message_probably_viewed(ch, msg, msgs) {
+                        let indent = if is_compact { " " } else { "    " };
+                        rendered_items.push(ChatRenderItem::Line(Line::from(vec![
+                            Span::styled(
+                                format!("{}✓ Viewed (probably)", indent),
+                                Style::default()
+                                    .fg(Color::Rgb(110, 120, 138))
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ])));
                     }
                 }
             }

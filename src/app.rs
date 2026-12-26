@@ -44,6 +44,7 @@ pub struct App {
     pub accounts: HashMap<String, AccountRuntime>,
     pub account_handles: BTreeMap<AccountId, AccountHandle>,
     pub account_clients: Arc<StdMutex<HashMap<String, DeltaClient>>>,
+    pub account_ws_txs: HashMap<String, mpsc::UnboundedSender<crate::gateway::messages::ClientMessage>>,
     pub pending_call_cleanups: Vec<tokio::task::JoinHandle<()>>,
     pub last_video_preview_encode: Option<std::time::Instant>,
     pub vim_cmd: Option<String>,
@@ -294,6 +295,7 @@ impl App {
             accounts,
             account_handles,
             account_clients,
+            account_ws_txs: HashMap::new(),
             pending_call_cleanups: Vec::new(),
             last_video_preview_encode: None,
             vim_cmd: None,
@@ -628,6 +630,8 @@ impl App {
         let api_client = self.client_for_account_arc(&account_id);
         let acc_id_spawn = account_id.clone();
 
+        let (ws_out_tx, ws_out_rx) = mpsc::unbounded_channel();
+        self.account_ws_txs.insert(account_id.clone(), ws_out_tx);
         let handle = tokio::spawn(async move {
             let (gw_tx, mut gw_rx) = mpsc::channel(128);
 
@@ -674,7 +678,7 @@ impl App {
                 }
             };
 
-            let client = BonfireClient::new(effective_gw_url, token, gw_tx);
+            let client = BonfireClient::with_outbound(effective_gw_url, token, gw_tx, ws_out_rx);
             let client_handle = client.start();
 
             while let Some(gw_event) = gw_rx.recv().await {
@@ -726,6 +730,30 @@ impl App {
             AppEvent::Resize(_, _) => {}
             AppEvent::Tick => {
                 self.flush_pending_presence_if_due(false);
+                self.state.prune_expired_typing();
+                // Auto-stop local typing indicator after 4s of inactivity
+                if let Some((_, _, last_sent)) = self.state.local_typing_state.as_ref() {
+                    if last_sent.elapsed() >= std::time::Duration::from_secs(4) {
+                        self.stop_local_typing();
+                    }
+                }
+                // Keep active DM peer's last-seen-online timestamp fresh while online
+                if let Some(ch) = self.state.active_channel().cloned() {
+                    if ch.channel_type == "DirectMessage" {
+                        let acc_id = self.state.account_for_channel(&ch.id).to_string();
+                        if let Some(peer_uid) = self.state.dm_peer_id_for_channel(&ch) {
+                            if let Some(pres) = self
+                                .state
+                                .users
+                                .get(&peer_uid)
+                                .and_then(|u| u.status.as_ref())
+                                .and_then(|s| s.presence.clone())
+                            {
+                                self.state.record_user_online_if_active(&acc_id, &peer_uid, &pres);
+                            }
+                        }
+                    }
+                }
             }
             AppEvent::Gateway(gw) => self.handle_gateway_for_account(account_id, gw).await,
             AppEvent::ApiLoginSuccess { token, is_bot } | AppEvent::LoginSuccess { token, is_bot } => {
@@ -3221,6 +3249,7 @@ impl App {
                         self.cleanup_staged_temp_files();
                         self.state.set_status("Cleared pending attachments");
                     } else {
+                        self.stop_local_typing();
                         self.state.focus = Focus::Chat;
                     }
                 }
@@ -3228,6 +3257,7 @@ impl App {
                     self.paste_clipboard_image();
                 }
                 KeyCode::Enter => {
+                    self.stop_local_typing();
                     let content = self.state.input_clear();
                     if !content.trim().is_empty() || !self.state.pending_attachments.is_empty() {
                         self.send_message(content).await;
@@ -3260,6 +3290,7 @@ impl App {
                 }
                 KeyCode::Char(c) => {
                     self.state.input_insert_char(c);
+                    self.notify_typing_activity();
                 }
                 _ => {}
             },
@@ -3622,6 +3653,9 @@ impl App {
                     }
 
                     for u in users {
+                        if let Some(pres) = u.status.as_ref().and_then(|s| s.presence.as_ref()) {
+                            self.state.record_user_online_if_active(account_id, &u.id, pres);
+                        }
                         self.state.user_accounts.insert(u.id.clone(), account_id.to_string());
                         self.state.sync_user_relationships(account_id, &u);
                         self.state.users.insert(u.id.clone(), u);
@@ -3967,6 +4001,9 @@ impl App {
                     }
                 }
                 ServerMessage::UserRelationship { id: _, user } => {
+                    if let Some(pres) = user.status.as_ref().and_then(|s| s.presence.as_ref()) {
+                        self.state.record_user_online_if_active(account_id, &user.id, pres);
+                    }
                     self.state.user_accounts.insert(user.id.clone(), account_id.to_string());
                     self.state.sync_user_relationships(account_id, &user);
                     if user.relationship == Some(RelationshipStatus::Incoming) {
@@ -3977,8 +4014,94 @@ impl App {
                     }
                     self.state.users.insert(user.id.clone(), user);
                 }
+                ServerMessage::ChannelStartTyping { id, user } => {
+                    let cur_uid = self
+                        .state
+                        .current_user_for_account(account_id)
+                        .map(|u| u.id.as_str());
+                    if Some(user.as_str()) != cur_uid {
+                        self.state
+                            .typing_users
+                            .entry(id)
+                            .or_default()
+                            .insert(user, std::time::Instant::now() + std::time::Duration::from_secs(6));
+                    }
+                }
+                ServerMessage::ChannelStopTyping { id, user } => {
+                    if let Some(map) = self.state.typing_users.get_mut(&id) {
+                        map.remove(&user);
+                        if map.is_empty() {
+                            self.state.typing_users.remove(&id);
+                        }
+                    }
+                }
+                ServerMessage::UserUpdate { id, data } => {
+                    if let Some(status_val) = data.get("status") {
+                        if let Ok(new_status) = serde_json::from_value::<UserStatus>(status_val.clone()) {
+                            if let Some(ref pres) = new_status.presence {
+                                self.state.record_user_online_if_active(account_id, &id, pres);
+                            }
+                            if let Some(u) = self.state.users.get_mut(&id) {
+                                u.status = Some(new_status.clone());
+                            }
+                            if let Some(u) = self.state.account_users.get_mut(account_id) {
+                                if u.id == id {
+                                    u.status = Some(new_status);
+                                }
+                            }
+                        }
+                    } else if let Some(pres_val) = data.get("status.presence") {
+                        if let Ok(pres) = serde_json::from_value::<Presence>(pres_val.clone()) {
+                            self.state.record_user_online_if_active(account_id, &id, &pres);
+                            if let Some(u) = self.state.users.get_mut(&id) {
+                                let st = u.status.get_or_insert_with(|| UserStatus {
+                                    presence: None,
+                                    text: None,
+                                });
+                                st.presence = Some(pres);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             },
+        }
+    }
+
+    pub fn notify_typing_activity(&mut self) {
+        let Some(cid) = self.state.active_channel_id.clone() else {
+            return;
+        };
+        let acc_id = self.state.account_for_channel(&cid).to_string();
+        let now = std::time::Instant::now();
+        let should_send = match self.state.local_typing_state.as_ref() {
+            Some((prev_acc, prev_cid, last_sent))
+                if prev_acc == &acc_id && prev_cid == &cid =>
+            {
+                last_sent.elapsed() >= std::time::Duration::from_secs(3)
+            }
+            _ => {
+                self.stop_local_typing();
+                true
+            }
+        };
+        if should_send {
+            if let Some(tx) = self.account_ws_txs.get(&acc_id) {
+                let _ = tx.send(crate::gateway::messages::ClientMessage::BeginTyping {
+                    channel: cid.clone(),
+                });
+            }
+            self.state.local_typing_state = Some((acc_id, cid, now));
+        }
+    }
+
+    pub fn stop_local_typing(&mut self) {
+        if let Some((acc_id, cid, _)) = self.state.local_typing_state.take() {
+            if let Some(tx) = self.account_ws_txs.get(&acc_id) {
+                let _ = tx.send(crate::gateway::messages::ClientMessage::EndTyping {
+                    channel: cid,
+                });
+            }
         }
     }
 

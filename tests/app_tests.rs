@@ -762,11 +762,13 @@ fn test_gateway_resilience_and_heartbeat_ping() {
     let json = serde_json::to_string(&ping).unwrap();
     assert_eq!(json, r#"{"type":"Ping","data":0}"#);
 
-    // Resilient parsing of unknown/unhandled events (typing indicators, reactions, etc.)
+    // Typing indicator parses cleanly into typed ServerMessage::ChannelStartTyping
     let typing_json = r#"{"type":"ChannelStartTyping","id":"c_123","user":"u_456"}"#;
     let msg = ServerMessage::parse_resilient(typing_json);
-    assert!(msg.is_some());
-    assert!(matches!(msg.unwrap(), ServerMessage::Unknown));
+    assert!(matches!(
+        msg,
+        Some(ServerMessage::ChannelStartTyping { ref id, ref user }) if id == "c_123" && user == "u_456"
+    ));
 
     let reaction_json = r#"{"type":"MessageReact","id":"m_1","channel_id":"c_1","user_id":"u_1","emoji_id":"👍"}"#;
     let msg_react = ServerMessage::parse_resilient(reaction_json);
@@ -6635,4 +6637,140 @@ async fn test_discussion4_emoji_pipeline_account_scoping_429_and_burst_queue() {
         queued += 1;
     }
     assert_eq!(queued, 8, "all 8 burst emoji fetches should queue cleanly");
+}
+
+#[tokio::test]
+async fn test_typing_indicators_two_way_and_dm_viewed_probably() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use stoat_tui::api::models::{Channel, Message, Presence, User, UserStatus};
+    use stoat_tui::event::AppEvent;
+    use stoat_tui::gateway::messages::{ClientMessage, ServerMessage};
+    use stoat_tui::gateway::GatewayEvent;
+    use stoat_tui::state::{ActiveRail, Focus};
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let picker = std::sync::Arc::new(ratatui_image::picker::Picker::halfblocks());
+    let (cfg, _guard) = isolated_config(None);
+    let mut app = stoat_tui::app::App::new(cfg, tx, picker);
+    app.state.show_login_modal = false;
+    app.state.show_member_rail = false;
+
+    let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMessage>();
+    app.account_ws_txs.insert("primary".to_string(), ws_tx);
+
+    let me = User {
+        id: "u_me".to_string(),
+        username: "Me".to_string(),
+        ..Default::default()
+    };
+    let peer = User {
+        id: "u_peer".to_string(),
+        username: "Roman".to_string(),
+        status: Some(UserStatus {
+            presence: Some(Presence::Offline),
+            text: None,
+        }),
+        ..Default::default()
+    };
+    app.state.current_user = Some(me.clone());
+    app.state.account_users.insert("primary".to_string(), me.clone());
+    app.state.users.insert(me.id.clone(), me);
+    app.state.users.insert(peer.id.clone(), peer);
+
+    let dm = Channel {
+        id: "dm_test".to_string(),
+        channel_type: "DirectMessage".to_string(),
+        recipients: Some(vec!["u_me".to_string(), "u_peer".to_string()]),
+        ..Default::default()
+    };
+    app.state.channels.insert(dm.id.clone(), dm.clone());
+    app.state.dms.push(dm.clone());
+    app.state.active_rail = ActiveRail::DirectMessages;
+    app.state.active_server_id = None;
+    app.state.active_channel_id = Some(dm.id.clone());
+    app.state.messages.insert(
+        dm.id.clone(),
+        vec![Message {
+            id: "01H00000000000000000000001".to_string(),
+            channel: dm.id.clone(),
+            author: "u_me".to_string(),
+            content: Some("hey!".to_string()),
+            ..Default::default()
+        }],
+    );
+
+    // 1. Outbound BeginTyping on char insert, EndTyping on Esc
+    app.state.focus = Focus::Input;
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE))).await;
+    assert!(matches!(
+        ws_rx.try_recv().unwrap(),
+        ClientMessage::BeginTyping { channel } if channel == "dm_test"
+    ));
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))).await;
+    assert!(matches!(
+        ws_rx.try_recv().unwrap(),
+        ClientMessage::EndTyping { channel } if channel == "dm_test"
+    ));
+
+    // 2. Inbound ChannelStartTyping displays on composer border; ChannelStopTyping clears it
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "primary".to_string(),
+        event: Box::new(AppEvent::Gateway(GatewayEvent::MessageReceived(
+            ServerMessage::ChannelStartTyping {
+                id: "dm_test".to_string(),
+                user: "u_peer".to_string(),
+            },
+        ))),
+    })
+    .await;
+
+    let backend = TestBackend::new(96, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut app.state)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let input_txt: String = (app.state.rect_input.top()..app.state.rect_input.bottom())
+        .map(|y| (app.state.rect_input.left()..app.state.rect_input.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(input_txt.contains("Roman is typing..."), "expected typing indicator on composer: {:?}", input_txt);
+
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "primary".to_string(),
+        event: Box::new(AppEvent::Gateway(GatewayEvent::MessageReceived(
+            ServerMessage::ChannelStopTyping {
+                id: "dm_test".to_string(),
+                user: "u_peer".to_string(),
+            },
+        ))),
+    })
+    .await;
+    assert!(app.state.active_typers_in_channel("dm_test").is_empty());
+
+    // 3. Before peer comes online -> no Viewed (probably)
+    assert!(!app.state.is_dm_message_probably_viewed(
+        &dm,
+        &app.state.messages["dm_test"][0],
+        &app.state.messages["dm_test"],
+    ));
+
+    // 4. UserUpdate marks peer Online -> renders "✓ Viewed (probably)" beneath self message
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "primary".to_string(),
+        event: Box::new(AppEvent::Gateway(GatewayEvent::MessageReceived(
+            ServerMessage::UserUpdate {
+                id: "u_peer".to_string(),
+                data: serde_json::json!({ "status": { "presence": "Online" } }),
+            },
+        ))),
+    })
+    .await;
+    terminal.draw(|f| stoat_tui::ui::render(f, &mut app.state)).unwrap();
+    let buf2 = terminal.backend().buffer().clone();
+    let chat_txt: String = (app.state.rect_chat.top()..app.state.rect_chat.bottom())
+        .map(|y| (app.state.rect_chat.left()..app.state.rect_chat.right()).map(|x| buf2[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(chat_txt.contains("Viewed (probably)"), "expected Viewed (probably) under self DM: {:?}", chat_txt);
 }

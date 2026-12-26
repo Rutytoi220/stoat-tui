@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub enum ClientMessage {
     Authenticate { token: String },
     Ping { data: u64 },
+    BeginTyping { channel: String },
+    EndTyping { channel: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +69,14 @@ pub enum ServerMessage {
     UserRelationship {
         id: String,
         user: User,
+    },
+    ChannelStartTyping {
+        id: String,
+        user: String,
+    },
+    ChannelStopTyping {
+        id: String,
+        user: String,
     },
     VoiceChannelJoin {
         id: String,
@@ -175,6 +185,33 @@ impl ServerMessage {
                     .get("id")
                     .and_then(|v| v.as_str())
                     .map(|id| ServerMessage::EmojiDelete { id: id.to_string() }),
+                "ChannelStartTyping" => {
+                    let id = val.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    let user = val.get("user").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    if !id.is_empty() && !user.is_empty() {
+                        Some(ServerMessage::ChannelStartTyping { id, user })
+                    } else {
+                        None
+                    }
+                }
+                "ChannelStopTyping" => {
+                    let id = val.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    let user = val.get("user").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    if !id.is_empty() && !user.is_empty() {
+                        Some(ServerMessage::ChannelStopTyping { id, user })
+                    } else {
+                        None
+                    }
+                }
+                "UserUpdate" => {
+                    let id = val.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    let data = val.get("data").cloned().unwrap_or(serde_json::Value::Null);
+                    if !id.is_empty() {
+                        Some(ServerMessage::UserUpdate { id, data })
+                    } else {
+                        None
+                    }
+                }
                 _ => Some(ServerMessage::Unknown),
             }
         } else {

@@ -167,13 +167,35 @@ impl<'a> Widget for MessageInput<'a> {
             } else {
                 String::new()
             };
-            let block = Block::default()
+            let typing_title = self
+                .state
+                .active_channel_id
+                .as_deref()
+                .map(|cid| self.state.active_typers_in_channel(cid))
+                .and_then(|typers| match typers.len() {
+                    0 => None,
+                    1 => Some(format!(" ✎ {} is typing... ", typers[0])),
+                    2 => Some(format!(" ✎ {} and {} are typing... ", typers[0], typers[1])),
+                    n => Some(format!(" ✎ {} people are typing... ", n)),
+                });
+            let mut block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(border_style)
                 .style(ratatui::style::Style::default().bg(surface_bg))
                 .title_top(title_top)
                 .title_bottom(ratatui::text::Line::from(counter_text).right_aligned());
+            if let Some(t) = typing_title {
+                block = block.title_bottom(
+                    ratatui::text::Line::from(ratatui::text::Span::styled(
+                        t,
+                        ratatui::style::Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(ratatui::style::Modifier::ITALIC),
+                    ))
+                    .left_aligned(),
+                );
+            }
             let inner = block.inner(area);
             block.render(area, buf);
             inner

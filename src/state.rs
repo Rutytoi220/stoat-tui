@@ -302,6 +302,12 @@ pub struct AppState {
     // Custom emoji resolution cache (emoji_id -> name) + negative cache
     pub emoji_cache: HashMap<String, String>,
     pub account_emoji_caches: HashMap<String, HashMap<String, String>>,
+    /// Active remote typing indicators: `channel_id -> (user_id -> expires_at)`.
+    pub typing_users: HashMap<String, HashMap<String, std::time::Instant>>,
+    /// Last outbound `BeginTyping` sent by us: `(account_id, channel_id, last_sent_at)`.
+    pub local_typing_state: Option<(String, String, std::time::Instant)>,
+    /// Latest unix timestamp (ms) at which each `(account_id, user_id)` was observed online/active.
+    pub peer_last_seen_online: HashMap<(String, String), i64>,
     pub emoji_missing: HashSet<(String, String)>,
     pub emoji_retry_after: HashMap<(String, String), std::time::Instant>,
     pub pending_emoji_fetches: Arc<Mutex<HashSet<(String, String)>>>,
@@ -510,6 +516,9 @@ impl AppState {
             user_fetch_tx: None,
             emoji_cache: HashMap::new(),
             account_emoji_caches: HashMap::new(),
+            typing_users: HashMap::new(),
+            local_typing_state: None,
+            peer_last_seen_online: HashMap::new(),
             emoji_missing: HashSet::new(),
             emoji_retry_after: HashMap::new(),
             pending_emoji_fetches: Arc::new(Mutex::new(HashSet::new())),
@@ -1109,6 +1118,82 @@ impl AppState {
         text: &str,
     ) -> (String, Vec<String>) {
         resolve_custom_emojis_in_text(text, self.emoji_cache_for_account(account_id))
+    }
+
+    /// Returns display names of non-expired users currently typing in `channel_id`.
+    pub fn active_typers_in_channel(&self, channel_id: &str) -> Vec<String> {
+        let now = std::time::Instant::now();
+        let acc_id = self.account_for_channel(channel_id);
+        let cur_uid = self.current_user_for_account(acc_id).map(|u| u.id.as_str());
+        let Some(map) = self.typing_users.get(channel_id) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for (uid, expires) in map {
+            if *expires <= now || Some(uid.as_str()) == cur_uid {
+                continue;
+            }
+            let name = self
+                .users
+                .get(uid)
+                .map(|u| u.name().to_string())
+                .unwrap_or_else(|| format!("User {}", &uid[..uid.len().min(6)]));
+            names.push(name);
+        }
+        names.sort();
+        names
+    }
+
+    pub fn prune_expired_typing(&mut self) {
+        let now = std::time::Instant::now();
+        self.typing_users.retain(|_, map| {
+            map.retain(|_, exp| *exp > now);
+            !map.is_empty()
+        });
+    }
+
+    pub fn record_user_online_if_active(&mut self, account_id: &str, user_id: &str, presence: &Presence) {
+        if !matches!(presence, Presence::Offline | Presence::Invisible) {
+            self.peer_last_seen_online.insert(
+                (account_id.to_string(), user_id.to_string()),
+                chrono::Utc::now().timestamp_millis(),
+            );
+        }
+    }
+
+    /// Heuristic for 1-on-1 DMs: returns `true` for a self-sent message if the peer
+    /// was observed online at or after the message's timestamp, or sent a later reply.
+    pub fn is_dm_message_probably_viewed(&self, channel: &Channel, msg: &Message, channel_msgs: &[Message]) -> bool {
+        if channel.channel_type != "DirectMessage" {
+            return false;
+        }
+        let acc_id = self.account_for_channel(&channel.id);
+        let cur_uid = match self.current_user_for_account(acc_id) {
+            Some(u) => u.id.as_str(),
+            None => return false,
+        };
+        if msg.author != cur_uid {
+            return false;
+        }
+        let Some(peer_uid) = self.dm_peer_id_for_channel(channel) else {
+            return false;
+        };
+        if channel_msgs
+            .iter()
+            .any(|m| m.author == peer_uid && m.id > msg.id)
+        {
+            return true;
+        }
+        let Some(msg_ts_ms) = crate::api::models::ulid_timestamp(&msg.id).map(|dt| dt.timestamp_millis()) else {
+            return false;
+        };
+        if let Some(&last_seen) = self
+            .peer_last_seen_online
+            .get(&(acc_id.to_string(), peer_uid))
+        {
+            return last_seen >= msg_ts_ms;
+        }
+        false
     }
 
     pub fn dm_peer_id_for_channel(&self, channel: &Channel) -> Option<String> {

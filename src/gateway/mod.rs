@@ -45,6 +45,7 @@ pub struct BonfireClient {
     gateway_url: String,
     token: String,
     event_tx: mpsc::Sender<GatewayEvent>,
+    outbound_rx: Option<mpsc::UnboundedReceiver<ClientMessage>>,
 }
 
 impl BonfireClient {
@@ -53,11 +54,27 @@ impl BonfireClient {
             gateway_url,
             token,
             event_tx,
+            outbound_rx: None,
         }
     }
 
-    pub fn start(self) -> tokio::task::JoinHandle<()> {
+    pub fn with_outbound(
+        gateway_url: String,
+        token: String,
+        event_tx: mpsc::Sender<GatewayEvent>,
+        outbound_rx: mpsc::UnboundedReceiver<ClientMessage>,
+    ) -> Self {
+        Self {
+            gateway_url,
+            token,
+            event_tx,
+            outbound_rx: Some(outbound_rx),
+        }
+    }
+
+    pub fn start(mut self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            let mut outbound_rx = self.outbound_rx.take();
             let mut backoff = Duration::from_secs(1);
             let max_backoff = Duration::from_secs(30);
 
@@ -120,6 +137,19 @@ impl BonfireClient {
                                         *ping_sent_clone.lock().await = Some(Instant::now());
                                         if write.send(WsMessage::Text(json)).await.is_err() {
                                             log_warn!("Failed to send gateway heartbeat ping");
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(out_msg) = async {
+                                    match outbound_rx.as_mut() {
+                                        Some(rx) => rx.recv().await,
+                                        None => std::future::pending().await,
+                                    }
+                                } => {
+                                    if let Ok(json) = serde_json::to_string(&out_msg) {
+                                        if write.send(WsMessage::Text(json)).await.is_err() {
+                                            log_warn!("Failed to send outbound gateway message");
                                             break;
                                         }
                                     }
