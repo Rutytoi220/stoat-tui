@@ -8,6 +8,7 @@ pub enum ClientMessage {
     Ping { data: u64 },
     BeginTyping { channel: String },
     EndTyping { channel: String },
+    Subscribe { server_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

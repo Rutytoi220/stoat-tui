@@ -3271,6 +3271,11 @@ impl App {
                         }
                     } else {
                         self.state.input_backspace();
+                        if self.state.input_buffer.is_empty() {
+                            self.stop_local_typing();
+                        } else {
+                            self.notify_typing_activity();
+                        }
                     }
                 }
                 KeyCode::Delete => {
@@ -3807,6 +3812,13 @@ impl App {
                     });
                 }
                 ServerMessage::Message(m) => {
+                    // Clear typing indicator immediately when a message arrives from that author
+                    if let Some(map) = self.state.typing_users.get_mut(&m.channel) {
+                        map.remove(&m.author);
+                        if map.is_empty() {
+                            self.state.typing_users.remove(&m.channel);
+                        }
+                    }
                     self.state.user_accounts.entry(m.author.clone()).or_insert_with(|| account_id.to_string());
                     self.state.channel_accounts.entry(m.channel.clone()).or_insert_with(|| account_id.to_string());
                     let _ = self.state.resolve_user_in_account(account_id, &m.author);
@@ -4602,7 +4614,25 @@ impl App {
     }
 
     pub async fn switch_to_channel(&mut self, channel_id: String) {
+        if self.state.active_channel_id.as_deref() != Some(channel_id.as_str()) {
+            self.stop_local_typing();
+        }
         self.state.active_channel_id = Some(channel_id.clone());
+        if let Some(sid) = self
+            .state
+            .channels
+            .get(&channel_id)
+            .and_then(|c| c.server.clone())
+        {
+            if self.state.subscribed_servers.insert(sid.clone()) {
+                let acc_id = self.state.account_for_server(&sid).to_string();
+                if let Some(tx) = self.account_ws_txs.get(&acc_id) {
+                    let _ = tx.send(crate::gateway::messages::ClientMessage::Subscribe {
+                        server_id: sid,
+                    });
+                }
+            }
+        }
         self.state.chat_scroll_offset = 0;
         self.state.unread_counts.remove(&channel_id);
         self.state.mention_counts.remove(&channel_id);

@@ -6773,4 +6773,56 @@ async fn test_typing_indicators_two_way_and_dm_viewed_probably() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(chat_txt.contains("Viewed (probably)"), "expected Viewed (probably) under self DM: {:?}", chat_txt);
+
+    // 5. Incoming Message clears typing_users immediately without waiting for 6s TTL
+    app.state.typing_users.entry("dm_test".to_string()).or_default().insert(
+        "u_peer".to_string(),
+        std::time::Instant::now() + std::time::Duration::from_secs(6),
+    );
+    app.handle_event(AppEvent::AccountScoped {
+        account_id: "primary".to_string(),
+        event: Box::new(AppEvent::Gateway(GatewayEvent::MessageReceived(
+            ServerMessage::Message(Message {
+                id: "01H00000000000000000000002".to_string(),
+                channel: "dm_test".to_string(),
+                author: "u_peer".to_string(),
+                content: Some("yo".to_string()),
+                ..Default::default()
+            }),
+        ))),
+    })
+    .await;
+    assert!(app.state.active_typers_in_channel("dm_test").is_empty());
+
+    // 6. Idle does not refresh peer_last_seen_online
+    app.state.peer_last_seen_online.clear();
+    app.state.record_user_online_if_active("primary", "u_peer", &Presence::Idle);
+    assert!(!app.state.peer_last_seen_online.contains_key(&("primary".to_string(), "u_peer".to_string())));
+
+    // 7. Backspace to empty sends EndTyping; switch_to_channel sends Subscribe once for server
+    app.state.input_clear();
+    app.state.focus = Focus::Input;
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))).await;
+    assert!(matches!(ws_rx.try_recv().unwrap(), ClientMessage::BeginTyping { .. }));
+    app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))).await;
+    assert!(matches!(ws_rx.try_recv().unwrap(), ClientMessage::EndTyping { .. }));
+
+    app.state.channels.insert(
+        "ch_srv_sub".to_string(),
+        Channel {
+            id: "ch_srv_sub".to_string(),
+            channel_type: "TextChannel".to_string(),
+            name: Some("general".to_string()),
+            server: Some("srv_sub".to_string()),
+            ..Default::default()
+        },
+    );
+    app.state.server_accounts.insert("srv_sub".to_string(), "primary".to_string());
+    app.switch_to_channel("ch_srv_sub".to_string()).await;
+    assert!(matches!(
+        ws_rx.try_recv().unwrap(),
+        ClientMessage::Subscribe { server_id } if server_id == "srv_sub"
+    ));
+    app.switch_to_channel("ch_srv_sub".to_string()).await;
+    assert!(ws_rx.try_recv().is_err(), "Subscribe should only be sent once per server");
 }

@@ -308,6 +308,8 @@ pub struct AppState {
     pub local_typing_state: Option<(String, String, std::time::Instant)>,
     /// Latest unix timestamp (ms) at which each `(account_id, user_id)` was observed online/active.
     pub peer_last_seen_online: HashMap<(String, String), i64>,
+    /// Server IDs for which `ClientMessage::Subscribe` has already been sent in this session.
+    pub subscribed_servers: HashSet<String>,
     pub emoji_missing: HashSet<(String, String)>,
     pub emoji_retry_after: HashMap<(String, String), std::time::Instant>,
     pub pending_emoji_fetches: Arc<Mutex<HashSet<(String, String)>>>,
@@ -519,6 +521,7 @@ impl AppState {
             typing_users: HashMap::new(),
             local_typing_state: None,
             peer_last_seen_online: HashMap::new(),
+            subscribed_servers: HashSet::new(),
             emoji_missing: HashSet::new(),
             emoji_retry_after: HashMap::new(),
             pending_emoji_fetches: Arc::new(Mutex::new(HashSet::new())),
@@ -1153,7 +1156,7 @@ impl AppState {
     }
 
     pub fn record_user_online_if_active(&mut self, account_id: &str, user_id: &str, presence: &Presence) {
-        if !matches!(presence, Presence::Offline | Presence::Invisible) {
+        if !matches!(presence, Presence::Offline | Presence::Invisible | Presence::Idle) {
             self.peer_last_seen_online.insert(
                 (account_id.to_string(), user_id.to_string()),
                 chrono::Utc::now().timestamp_millis(),
