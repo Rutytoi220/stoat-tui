@@ -955,21 +955,36 @@ impl App {
                         .and_then(|g| g.clone())
                         .map(|snap| (snap, c.show_local_preview))
                 });
+                let min_interval = if self.state.kitty_video_shm_enabled {
+                    std::time::Duration::from_millis(16)
+                } else {
+                    std::time::Duration::from_millis(33)
+                };
                 if let Some(ref mut cache) = self.state.image_cache {
                     if let Some((snap, show_local)) = maybe_snap {
                         if snap.is_remote || show_local {
                             let should_encode = self
                                 .last_video_preview_encode
-                                .map(|t| t.elapsed() >= std::time::Duration::from_millis(33))
+                                .map(|t| t.elapsed() >= min_interval)
                                 .unwrap_or(true);
                             if should_encode {
                                 self.last_video_preview_encode = Some(std::time::Instant::now());
-                                cache.insert("active_call_video".to_string(), snap.image);
+                                if self.state.kitty_video_shm_enabled {
+                                    self.state.latest_video_frame_image = Some(snap.image.clone());
+                                    if !cache.contains("active_call_video") {
+                                        cache.insert("active_call_video".to_string(), snap.image);
+                                    }
+                                } else {
+                                    self.state.latest_video_frame_image = None;
+                                    cache.insert("active_call_video".to_string(), snap.image);
+                                }
                             }
                         } else {
+                            self.state.latest_video_frame_image = None;
                             cache.remove("active_call_video");
                         }
                     } else {
+                        self.state.latest_video_frame_image = None;
                         cache.remove("active_call_video");
                     }
                 }

@@ -235,6 +235,9 @@ pub struct AppState {
     pub pending_external_picker: Option<PendingExternalPicker>,
     pub external_picker_running: bool,
     pub staged_temp_files: Vec<std::path::PathBuf>,
+    pub kitty_video_shm_enabled: bool,
+    pub pending_kitty_video_rect: Option<Rect>,
+    pub latest_video_frame_image: Option<image::DynamicImage>,
 
     pub show_login_modal: bool,
     pub is_demo_mode: bool,
@@ -452,6 +455,9 @@ impl AppState {
             pending_external_picker: None,
             external_picker_running: false,
             staged_temp_files: Vec::new(),
+            kitty_video_shm_enabled: false,
+            pending_kitty_video_rect: None,
+            latest_video_frame_image: None,
 
             show_login_modal: show_login,
             is_demo_mode: false,

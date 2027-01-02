@@ -245,6 +245,8 @@ async fn main() -> Result<()> {
     let mut event_handler = EventHandler::new_deferred(Duration::from_millis(30));
     let tx = event_handler.sender();
     let mut app = App::new(config, tx.clone(), picker.clone());
+    app.state.kitty_video_shm_enabled =
+        picker.protocol_type() == ratatui_image::picker::ProtocolType::Kitty;
     if let Some(cache) = nav_cache {
         app.state.hydrate_nav_cache(cache);
     }
@@ -281,6 +283,7 @@ async fn main() -> Result<()> {
     app.startup();
 
     // 10. Main event loop
+    let mut kitty_video_was_visible = false;
     while !app.state.should_quit {
         tokio::select! {
             Some(event) = event_handler.rx.recv() => {
@@ -318,6 +321,7 @@ async fn main() -> Result<()> {
             }
             // Immediately wipe diff buffer and repaint every pane cleanly
             app.state.needs_full_redraw = false;
+            kitty_video_was_visible = false;
             let _ = terminal.clear();
             terminal.draw(|f| ui::render(f, &mut app.state))?;
             continue;
@@ -328,6 +332,21 @@ async fn main() -> Result<()> {
                 let _ = terminal.clear();
             }
             terminal.draw(|f| ui::render(f, &mut app.state))?;
+            if let Some(vrect) = app.state.pending_kitty_video_rect.take() {
+                if let Some(ref img) = app.state.latest_video_frame_image {
+                    let fs = picker.font_size();
+                    let _ = stoat_tui::ui::kitty_video::emit_kitty_shm_frame(
+                        img,
+                        vrect,
+                        fs.width,
+                        fs.height,
+                    );
+                    kitty_video_was_visible = true;
+                }
+            } else if kitty_video_was_visible {
+                stoat_tui::ui::kitty_video::clear_kitty_video_image();
+                kitty_video_was_visible = false;
+            }
         }
     }
 

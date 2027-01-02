@@ -6826,3 +6826,42 @@ async fn test_typing_indicators_two_way_and_dm_viewed_probably() {
     app.switch_to_channel("ch_srv_sub".to_string()).await;
     assert!(ws_rx.try_recv().is_err(), "Subscribe should only be sent once per server");
 }
+
+#[test]
+fn test_kitty_shm_video_rgb24_downscale_escape_and_shm_write() {
+    use image::{DynamicImage, RgbImage};
+    use stoat_tui::ui::kitty_video::{
+        base64_encode, build_kitty_shm_escape, fast_rgb24_fit_pixels, write_posix_shm_rgb24,
+        KITTY_VIDEO_IMAGE_ID,
+    };
+
+    assert_eq!(base64_encode(b"/stoat-vid-1-0"), "L3N0b2F0LXZpZC0xLTA=");
+
+    // 1920x1080 downscaled into 320x240 cell box -> 320x180 exact RGB24
+    let src = DynamicImage::ImageRgb8(RgbImage::new(1920, 1080));
+    let (rgb, w, h) = fast_rgb24_fit_pixels(&src, 320, 240);
+    assert_eq!((w, h), (320, 180));
+    assert_eq!(rgb.len(), (320 * 180 * 3) as usize);
+
+    // Small image must NOT upscale
+    let small = DynamicImage::ImageRgb8(RgbImage::new(64, 48));
+    let (srgb, sw, sh) = fast_rgb24_fit_pixels(&small, 400, 300);
+    assert_eq!((sw, sh), (64, 48));
+    assert_eq!(srgb.len(), 64 * 48 * 3);
+
+    // Escape sequence uses t=s, f=24, fixed image ID, q=2, C=1
+    let seq = build_kitty_shm_escape("/stoat-vid-1-0", 320, 180, 40, 10, 5, 12);
+    assert!(seq.starts_with("\x1b[5;12H\x1b_G"), "unexpected prefix: {:?}", seq);
+    assert!(seq.contains("a=T,t=s,f=24,s=320,v=180"));
+    assert!(seq.contains(&format!("i={}", KITTY_VIDEO_IMAGE_ID)));
+    assert!(seq.contains("c=40,r=10,q=2,C=1;L3N0b2F0LXZpZC0xLTA=\x1b\\"));
+
+    // Real POSIX shm write (cleaned up immediately via shm_unlink)
+    let shm_name = write_posix_shm_rgb24(&[10, 20, 30, 40, 50, 60]).unwrap();
+    assert!(shm_name.starts_with("/stoat-vid-"));
+    #[cfg(unix)]
+    unsafe {
+        let cname = std::ffi::CString::new(shm_name.as_str()).unwrap();
+        assert_eq!(libc::shm_unlink(cname.as_ptr()), 0);
+    }
+}

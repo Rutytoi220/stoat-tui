@@ -1,5 +1,6 @@
 pub mod components;
 pub mod images;
+pub mod kitty_video;
 pub mod markdown;
 pub mod modals;
 pub mod theme;
@@ -74,9 +75,18 @@ pub fn write_str(buf: &mut Buffer, area: Rect, mut x: u16, y: u16, text: &str, s
 fn render_deferred_images(f: &mut Frame, state: &mut AppState) {
     // Clear background fills first so Kitty graphics render cleanly instead of dark rectangles.
     let deferred = std::mem::take(&mut state.deferred_image_renders);
+    let use_kitty_shm = state.kitty_video_shm_enabled;
+    let mut drew_shm_video = false;
+
     if let Some(ref mut cache) = state.image_cache {
         for (img_rect, key) in deferred {
             if img_rect.width == 0 || img_rect.height == 0 {
+                continue;
+            }
+            if use_kitty_shm && key == "active_call_video" {
+                f.render_widget(ratatui::widgets::Clear, img_rect);
+                state.pending_kitty_video_rect = Some(img_rect);
+                drew_shm_video = true;
                 continue;
             }
             if let Some(protocol) = cache.get_mut(&key) {
@@ -91,6 +101,9 @@ fn render_deferred_images(f: &mut Frame, state: &mut AppState) {
                 }
             }
         }
+    }
+    if !drew_shm_video {
+        state.pending_kitty_video_rect = None;
     }
 }
 
